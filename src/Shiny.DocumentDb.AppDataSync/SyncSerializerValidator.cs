@@ -11,56 +11,60 @@ namespace Shiny.DocumentDb.AppDataSync;
 /// instance is created and serialized through both; a divergence throws
 /// <see cref="SyncSerializerMismatchException"/> at host start rather than letting outbound JSON fail to
 /// round-trip silently.
+/// <para>
+/// The store's options come from the registered <see cref="IDocumentStore"/> itself
+/// (<see cref="IDocumentStore.JsonSerializerOptions"/>), so any provider works - IndexedDB in Blazor, Cosmos,
+/// LiteDB - not only the relational stores that register <see cref="DocumentStoreOptions"/>.
+/// </para>
 /// </summary>
 sealed class SyncSerializerValidator(
     SyncDocumentRegistry registry,
-    DocumentStoreOptions storeOptions,
+    IDocumentStore store,
     ILogger<SyncSerializerValidator> logger
 ) : IHostedService
 {
-    static readonly JsonSerializerOptions DefaultStoreOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = false
-    };
-
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        var options = storeOptions.JsonSerializerOptions ?? DefaultStoreOptions;
+        var options = store.JsonSerializerOptions;
 
         foreach (var registration in registry.All)
-        {
-            var probe = registration.CreateProbe();
-            if (probe == null)
-            {
-                logger.LogDebug(
-                    "Skipped serializer-equivalence check for '{Type}' — no probe instance could be created.",
-                    registration.DocumentType.FullName
-                );
-                continue;
-            }
+            this.Validate(registration, options);
 
-            string storeJson;
-            string syncJson;
-            try
-            {
-                storeJson = registration.SerializeViaStore(probe, options);
-                syncJson = registration.SerializeViaSync(probe);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Could not validate serializer equivalence for '{Type}'.",
-                    registration.DocumentType.FullName
-                );
-                continue;
-            }
-
-            if (!JsonEquivalent(storeJson, syncJson))
-                throw new SyncSerializerMismatchException(registration.DocumentType, storeJson, syncJson);
-        }
         return Task.CompletedTask;
+    }
+
+
+    void Validate(SyncDocumentRegistration registration, JsonSerializerOptions options)
+    {
+        var probe = registration.CreateProbe();
+        if (probe == null)
+        {
+            logger.LogDebug(
+                "Skipped serializer-equivalence check for '{Type}' — no probe instance could be created.",
+                registration.DocumentType.FullName
+            );
+            return;
+        }
+
+        string storeJson;
+        string syncJson;
+        try
+        {
+            storeJson = registration.SerializeViaStore(probe, options);
+            syncJson = registration.SerializeViaSync(probe);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not validate serializer equivalence for '{Type}'.",
+                registration.DocumentType.FullName
+            );
+            return;
+        }
+
+        if (!JsonEquivalent(storeJson, syncJson))
+            throw new SyncSerializerMismatchException(registration.DocumentType, storeJson, syncJson);
     }
 
 

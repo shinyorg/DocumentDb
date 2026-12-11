@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 
@@ -6,6 +7,17 @@ namespace Shiny.DocumentDb;
 
 public interface IDocumentStore
 {
+    /// <summary>
+    /// The System.Text.Json options this store actually serializes documents with - the ones handed to its options
+    /// class, or the defaults it built when none were. A feature that has to agree with the store's JSON (a sync
+    /// bridge, an export) reads it here instead of knowing which provider's options type to resolve.
+    /// </summary>
+    /// <remarks>
+    /// Every built-in store returns its own options. A custom store that doesn't override this gets
+    /// <see cref="DocumentStoreDefaults.JsonSerializerOptions"/>; override it if the store serializes with anything else.
+    /// </remarks>
+    JsonSerializerOptions JsonSerializerOptions => DocumentStoreDefaults.JsonSerializerOptions;
+
     // ── JSON collections (raw JSON, keyed by name or by type) ───────────
     // Supported on the relational providers (SQLite, SQLCipher, MySQL, MariaDB, SQL Server, PostgreSQL,
     // CockroachDB, Oracle, DuckDB) plus LiteDB and IndexedDB. The document-native and key-partitioned

@@ -16,6 +16,9 @@ namespace Shiny.DocumentDb.CosmosDb;
 public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStore, ITemporalDocumentStore, IChangeFeedDocumentStore, IDocumentMaintenance, IUnitOfWorkEngine, IAsyncDisposable, IDisposable
 {
     /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
+    /// <inheritdoc />
     public async Task ClearAll(CancellationToken cancellationToken = default)
     {
         await this.initSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);

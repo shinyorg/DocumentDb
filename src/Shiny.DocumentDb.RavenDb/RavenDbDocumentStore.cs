@@ -30,6 +30,9 @@ namespace Shiny.DocumentDb.RavenDb;
 /// </summary>
 public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IUnitOfWorkEngine, IDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     readonly RavenDbDocumentStoreOptions options;
     readonly IRavenStore ravenStore;
     readonly bool ownsStore;
@@ -49,11 +52,7 @@ public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore
     public RavenDbDocumentStore(RavenDbDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
 

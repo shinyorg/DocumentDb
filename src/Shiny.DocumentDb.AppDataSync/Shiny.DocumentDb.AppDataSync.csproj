@@ -8,6 +8,8 @@
 
     <ItemGroup>
         <PackageReference Include="Shiny.Data.Sync" />
+        <!-- direct reference for 6.0.3: Shiny.Data.Sync 7.2.0 brings 6.0.0, which ignores a context's own [JsonSourceGenerationOptions] -->
+        <PackageReference Include="Shiny.Extensions.Serialization" />
         <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     </ItemGroup>
 

@@ -16,6 +16,9 @@ namespace Shiny.DocumentDb;
 
 public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IObservableDocumentStore, IChangeFeedDocumentStore, IDocumentMaintenance, IQueryExecutor, IUnitOfWorkEngine, IDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     // Shared-connection mode (SQLite-style): one long-lived connection serialized by the semaphore.
     // Pooled mode (server SQL / DuckDB): per-op connections, no semaphore.
     readonly bool sharedMode;
@@ -2944,15 +2947,21 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
     // attach a DefaultJsonTypeInfoResolver up front so metadata is available immediately (e.g. when
     // materializing a computed column at table init) rather than only after the first JsonSerializer call
     // lazily attaches one. In strict mode (UseReflectionFallback = false) we leave the resolver null so a
-    // query against an unregistered type still fails fast with a clear error.
+    // query against an unregistered type still fails fast with a clear error. Both start from
+    // DocumentStoreDefaults, and a resolver the app put there stays first in the chain.
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The reflection resolver is only attached when UseReflectionFallback is true (the non-AOT path).")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "The reflection resolver is only attached when UseReflectionFallback is true (the non-AOT path).")]
-    internal static JsonSerializerOptions CreateDefaultJsonOptions(bool useReflectionFallback) => new()
+    internal static JsonSerializerOptions CreateDefaultJsonOptions(bool useReflectionFallback)
     {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = false,
-        TypeInfoResolver = useReflectionFallback ? new DefaultJsonTypeInfoResolver() : null
-    };
+        var options = new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
+        if (useReflectionFallback)
+        {
+            options.TypeInfoResolver = options.TypeInfoResolver is null
+                ? new DefaultJsonTypeInfoResolver()
+                : JsonTypeInfoResolver.Combine(options.TypeInfoResolver, new DefaultJsonTypeInfoResolver());
+        }
+        return options;
+    }
 
     static JsonTypeInfo<T>? FindTypeInfo<T>(JsonTypeInfo<T>? provided, JsonSerializerOptions options, bool useReflectionFallback)
     {
@@ -3901,6 +3910,8 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         readonly DocumentStore parent;
         // Tables this unit has already initialized, so repeat accesses inside it skip the DDL.
         readonly HashSet<string> initializedTables = new(StringComparer.OrdinalIgnoreCase);
+
+        public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
 
         public TransactionalDocumentStore(
             DbConnection connection,

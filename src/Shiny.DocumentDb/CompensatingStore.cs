@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 
@@ -55,6 +56,7 @@ abstract class CompensatingStore : IDocumentStore
     }
 
     // ── Everything else delegates to the live store (not compensated) ───
+    public JsonSerializerOptions JsonSerializerOptions => this.Inner.JsonSerializerOptions;
     public IDocumentQuery<T> Query<T>(JsonTypeInfo<T>? jsonTypeInfo = null) where T : class => this.Inner.Query(jsonTypeInfo);
     public Task Update<T>(T document, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class => this.Inner.Update(document, jsonTypeInfo, cancellationToken);
     public Task Update<T>(T document, bool patch, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class => this.Inner.Update(document, patch, jsonTypeInfo, cancellationToken);

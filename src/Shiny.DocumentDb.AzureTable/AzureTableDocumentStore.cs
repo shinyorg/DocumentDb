@@ -18,6 +18,9 @@ namespace Shiny.DocumentDb.AzureTable;
 /// </summary>
 public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IUnitOfWorkEngine, IDisposable, IAsyncDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     // Azure Table caps a single String property at 64 KiB (32 K UTF-16 chars) and a whole entity at 1 MB.
     // Guard the serialized body against the per-property cap with a clear error instead of a raw storage 413.
     const int MaxBodyChars = 32 * 1024;
@@ -47,11 +50,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
     public AzureTableDocumentStore(AzureTableDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
 

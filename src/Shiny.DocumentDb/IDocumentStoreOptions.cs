@@ -53,9 +53,5 @@ public interface IDocumentStoreOptions
     /// <see cref="System.Text.Json.Serialization.Metadata.JsonTypeInfo"/> modifier before the store is built.
     /// </summary>
     JsonSerializerOptions EnsureSerializerOptions()
-        => this.SerializerOptions ??= new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        => this.SerializerOptions ??= new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
 }

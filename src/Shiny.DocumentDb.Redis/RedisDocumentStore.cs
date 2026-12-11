@@ -25,6 +25,9 @@ namespace Shiny.DocumentDb.Redis;
 /// </summary>
 public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IUnitOfWorkEngine, IDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     readonly RedisDocumentStoreOptions options;
     readonly IConnectionMultiplexer mux;
     readonly bool ownsMux;
@@ -52,11 +55,7 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
     public RedisDocumentStore(RedisDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
         this.keyPrefix = string.IsNullOrEmpty(options.KeyNamespace) ? "" : options.KeyNamespace + ":";

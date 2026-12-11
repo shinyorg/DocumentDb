@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq.Expressions;
 using System.Text.Json;
@@ -900,12 +901,12 @@ public class OutboxTests : IDisposable
     public async Task Dispatch_LinksItsSpanToTheEnqueueingActivity()
     {
         using var source = new ActivitySource("OutboxTests.Enqueue");
-        var captured = new List<Activity>();
+        var captured = new ConcurrentQueue<Activity>();
         using var listener = new ActivityListener
         {
             ShouldListenTo = s => s.Name is "OutboxTests.Enqueue" or "Shiny.DocumentDb",
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-            ActivityStopped = captured.Add
+            ActivityStopped = captured.Enqueue
         };
         ActivitySource.AddActivityListener(listener);
 
@@ -922,7 +923,7 @@ public class OutboxTests : IDisposable
 
         await new OutboxRunner(store, new RecordingDispatcher(), Fast()).DrainOnce();
 
-        var dispatch = Assert.Single(captured, a => a.OperationName == "outbox.dispatch");
+        var dispatch = Assert.Single(captured.ToArray(), a => a.OperationName == "outbox.dispatch" && a.TraceId.ToString() == traceId);
         Assert.Equal(traceId, dispatch.TraceId.ToString());
     }
 

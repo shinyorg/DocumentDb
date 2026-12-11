@@ -13,6 +13,9 @@ namespace Shiny.DocumentDb.IndexedDb;
 
 public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentStore, ITemporalDocumentStore, IUnitOfWorkEngine, IAsyncDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     readonly IndexedDbDocumentStoreOptions options;
     readonly JsonSerializerOptions jsonOptions;
     readonly IdAccessorCache idCache;
@@ -40,11 +43,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
     public IndexedDbDocumentStore(IndexedDbDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
         options.ResolveVersionJsonPaths(this.jsonOptions);

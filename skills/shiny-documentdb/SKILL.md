@@ -231,6 +231,9 @@ triggers:
   - QueryPlan
   - QueryExecution
   - IDocumentStoreOptions
+  - IDocumentStore.JsonSerializerOptions
+  - DocumentStoreDefaults
+  - default JsonSerializerOptions
   - custom provider
   - write a provider
   - Cancel interceptor
@@ -1429,6 +1432,8 @@ var ctx = new AppJsonContext(new JsonSerializerOptions
 ```
 
 Pass `ctx.Options` to `DocumentStoreOptions.JsonSerializerOptions` so the expression visitor and serializer share the same configuration.
+
+For the same options on every store, set **`DocumentStoreDefaults.JsonSerializerOptions = ctx.Options;`** once at startup, before any store is built. A store whose options have no `JsonSerializerOptions` starts from a copy of it (camel case, not indented, by default); a store's own options always win. Never mutate the default after stores exist - replace it before building them.
 
 ### Optional JsonTypeInfo<T> Parameters
 
@@ -3554,7 +3559,7 @@ opts.ConfigureDocument<Order>(cfg => cfg.OnBeforeWrite(async (ctx, ct) =>
 
 ## Writing a provider (12.0+)
 
-The nine document providers share one `IDocumentQuery<T>` implementation. A provider derives from public **`DocumentQueryBase<T>`** and implements four members — `Clone()`, `ExecuteAsync(QueryPlan<T>)`, `DeleteMatchingAsync`, `SetPropertyMatchingAsync` — and inherits builder state/immutability, query-filter resolution, all client-side terminals, grouping, cursor paging, string projection, and the set-based-write interceptor plumbing. `ExecuteAsync` returns `QueryExecution<T>.Candidates` (nothing applied server-side), `.Filtered`, `.Complete`, or `.Partial(...)`; the base applies only what the engine did not. **Report push-down honestly** — claiming ordering/paging you did not apply silently returns wrong results. Optional hooks (`SetPropertiesMatchingAsync` for multi-property `ExecuteUpdate`, `ObserveChanges`, `FullTextSearchCore`, `NearestVectorsCore`, `ToQueryString`, `ToCursorPage`) and the aggregate hooks (`CountCore`/`MaxCore`/…) have safe defaults; override only what the engine can do itself. On the options side implement **`IDocumentStoreOptions`** — `Mappings`, `TypeNameResolution`, `Capabilities`, the interceptor pair, and `SerializerOptions`/`EnsureSerializerOptions` — and `ConfigureDocument<T>` plus every cross-cutting feature (soft delete, `cfg.MapJsonSchema`, field encryption) lights up for free. All per-type mapping state lives in the shared `DocumentMappingRegistry`; `Capabilities` is what the configuration validation pass reads to reject mappings your backend cannot honor.
+The nine document providers share one `IDocumentQuery<T>` implementation. A provider derives from public **`DocumentQueryBase<T>`** and implements four members — `Clone()`, `ExecuteAsync(QueryPlan<T>)`, `DeleteMatchingAsync`, `SetPropertyMatchingAsync` — and inherits builder state/immutability, query-filter resolution, all client-side terminals, grouping, cursor paging, string projection, and the set-based-write interceptor plumbing. `ExecuteAsync` returns `QueryExecution<T>.Candidates` (nothing applied server-side), `.Filtered`, `.Complete`, or `.Partial(...)`; the base applies only what the engine did not. **Report push-down honestly** — claiming ordering/paging you did not apply silently returns wrong results. Optional hooks (`SetPropertiesMatchingAsync` for multi-property `ExecuteUpdate`, `ObserveChanges`, `FullTextSearchCore`, `NearestVectorsCore`, `ToQueryString`, `ToCursorPage`) and the aggregate hooks (`CountCore`/`MaxCore`/…) have safe defaults; override only what the engine can do itself. The store overrides **`IDocumentStore.JsonSerializerOptions`** - return the options you really serialize with (the ones given to your options class, or the defaults you built when none were); features such as the AppDataSync serializer check read it. It is a default interface member returning `DocumentStoreDefaults.JsonSerializerOptions`, so a store that falls back to a copy of those defaults needs no override. On the options side implement **`IDocumentStoreOptions`** — `Mappings`, `TypeNameResolution`, `Capabilities`, the interceptor pair, and `SerializerOptions`/`EnsureSerializerOptions` — and `ConfigureDocument<T>` plus every cross-cutting feature (soft delete, `cfg.MapJsonSchema`, field encryption) lights up for free. All per-type mapping state lives in the shared `DocumentMappingRegistry`; `Capabilities` is what the configuration validation pass reads to reject mappings your backend cannot honor.
 
 Store writes bracket persistence with the shared pipeline on `DocumentProviderBase` (implement `Mappings`, `IdCache`, `ResolveTypeInfo`, `ResolveDocumentTypeName`): `BeginWriteAsync(op, doc, id, typeInfo, ct)` → check `write.Proceed` (false = an interceptor replaced the write; `Remove` returns `write.CancelResult`), take `write.Doc`, get the id with `ResolveInsertId`/`ResolveInsertIdAsync` (insert) or `RequireDocumentId` (update), persist, then `CompleteWriteAsync(write, id, version, changeType, doc, ct)` which runs `AfterWrite` and publishes the change (buffered until commit inside a unit of work). Never re-implement `PublishChange` — the base owns the broadcaster.
 
@@ -3897,7 +3902,10 @@ builder.Services
 - Inbound applies run under `SaveChanges(suppressInterceptors: true)` → no echo back, no other interceptor.
 - Set-based writes (`ExecuteUpdate`/`ExecuteDelete`/`Clear<T>`) throw `SyncBulkWriteNotSupportedException`
   on synced types; use `ClearAll` for a local whole-store reset. Batch writes enqueue per item.
-- The store + sync serializers are validated to share one JSON contract at startup.
+- The store + sync serializers are validated to share one JSON contract at startup. The store side is read from
+  `IDocumentStore.JsonSerializerOptions`, so it works on every provider (IndexedDB in Blazor, LiteDB, Cosmos...),
+  not only the relational ones that register `DocumentStoreOptions` - never register a fake `DocumentStoreOptions`
+  to get past it.
 
 ## OData Endpoints (Shiny.DocumentDb.OData / Shiny.DocumentDb.AspNetCore.OData)
 

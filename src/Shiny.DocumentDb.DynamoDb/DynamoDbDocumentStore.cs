@@ -19,6 +19,9 @@ namespace Shiny.DocumentDb.DynamoDb;
 /// </summary>
 public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IChangeFeedDocumentStore, IUnitOfWorkEngine, IDisposable, IAsyncDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     // DynamoDB caps a single item at 400 KB. Guard the serialized body with a clear error.
     const int MaxItemBytes = 390 * 1024;
     const int BatchWriteChunkSize = 25;
@@ -47,11 +50,7 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
     public DynamoDbDocumentStore(DynamoDbDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
 

@@ -20,6 +20,9 @@ namespace Shiny.DocumentDb.Firestore;
 /// </summary>
 public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IChangeFeedDocumentStore, IUnitOfWorkEngine, IDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     const int BatchWriteChunkSize = 400; // Firestore caps a WriteBatch at 500 operations; stay under.
 
     readonly FirestoreDocumentStoreOptions options;
@@ -38,11 +41,7 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
     public FirestoreDocumentStore(FirestoreDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
 

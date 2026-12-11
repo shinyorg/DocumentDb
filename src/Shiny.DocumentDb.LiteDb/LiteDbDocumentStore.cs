@@ -13,6 +13,9 @@ namespace Shiny.DocumentDb.LiteDb;
 
 public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore, ITemporalDocumentStore, IObservableDocumentStore, IUnitOfWorkEngine, IDisposable
 {
+    /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
     readonly LiteDatabase db;
     readonly LiteDbDocumentStoreOptions options;
     readonly JsonSerializerOptions jsonOptions;
@@ -40,11 +43,7 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
     {
         this.options = options;
         this.db = new LiteDatabase(options.ConnectionString);
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
         options.ResolveVersionJsonPaths(this.jsonOptions);
@@ -946,6 +945,8 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
 
     sealed class LiteDbTransactionalStore(LiteDbDocumentStore owner) : IDocumentStore
     {
+        public JsonSerializerOptions JsonSerializerOptions => owner.JsonSerializerOptions;
+
         public IDocumentQuery<T> Query<T>(JsonTypeInfo<T>? jsonTypeInfo = null) where T : class
             => owner.Query(jsonTypeInfo);
 

@@ -15,6 +15,9 @@ namespace Shiny.DocumentDb.MongoDb;
 public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore, ITemporalDocumentStore, IDocumentMaintenance, IUnitOfWorkEngine, IDisposable
 {
     /// <inheritdoc />
+    public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
+
+    /// <inheritdoc />
     public async Task ClearAll(CancellationToken cancellationToken = default)
     {
         using var cursor = await this.database
@@ -51,11 +54,7 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
     public MongoDbDocumentStore(MongoDbDocumentStoreOptions options)
     {
         this.options = options;
-        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = false
-        };
+        this.jsonOptions = options.JsonSerializerOptions ?? new JsonSerializerOptions(DocumentStoreDefaults.JsonSerializerOptions);
         this.logging = options.Logging;
         this.idCache = new IdAccessorCache(options.ResolveIdPropertyName, options.IdConverters);
         this.client = this.CreateMongoClient(options);
