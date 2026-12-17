@@ -168,6 +168,30 @@ public class EncryptionTests
         Assert.Equal("m3", single.Id);
     }
 
+    // A registered predicate rewriter (encryption) must see the bound values, so compiled filters and cached string
+    // filters skip the reusable IR and go through the rewritten expression — still matching the ciphertext.
+    static readonly CompiledFilter<Member, string> MemberEmailIs = CompiledFilter.Create((Member m, string email) => m.Email == email);
+
+    [Fact]
+    public async Task Deterministic_CompiledAndCachedStringFiltersCompareCiphertext()
+    {
+        using var store = CreateStore(o =>
+        {
+            o.UseEncryptor(Encryptor);
+            o.ConfigureDocument<Member>(cfg => cfg.MapProperty(x => x.Email, p => p.Encrypt(EncryptionMode.Deterministic)));
+        });
+
+        await store.Insert(new Member { Id = "m1", Email = "a@x.com", Region = "eu" });
+        await store.Insert(new Member { Id = "m2", Email = "a@x.com", Region = "us" });
+        await store.Insert(new Member { Id = "m3", Email = "b@x.com", Region = "eu" });
+
+        Assert.Equal(2, await store.Query<Member>().Where(MemberEmailIs, "a@x.com").Count());
+        Assert.Equal(1, await store.Query<Member>().Where(MemberEmailIs, "b@x.com").Count());
+
+        foreach (var (email, expected) in new[] { ("a@x.com", 2), ("b@x.com", 1), ("c@x.com", 0) })
+            Assert.Equal(expected, await store.Query<Member>().Where($"Email == {email}").Count());
+    }
+
     [Fact]
     public async Task Deterministic_EqualitySurvivesProjectionAndGrouping()
     {

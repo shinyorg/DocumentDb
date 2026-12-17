@@ -38,4 +38,39 @@ static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    // ── String-grammar filters (FilterStringAnalyzer) ───────────────────────
+    // Warnings rather than errors: the analyzer mirrors the runtime grammar, and a mirror should never be what stops a
+    // build. Raise them with .editorconfig (dotnet_diagnostic.DDB010.severity = error) to fail the build instead.
+
+    public static readonly DiagnosticDescriptor UnknownFilterField = new(
+        "DDB010",
+        "Unknown field in a filter string",
+        "'{0}' is not a property of '{1}'; this filter will throw when the query is built",
+        Category,
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor FilterSyntax = new(
+        "DDB011",
+        "Filter string does not parse",
+        "Filter syntax error: {0}",
+        Category,
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor UnknownFilterFunction = new(
+        "DDB012",
+        "Unknown function in a filter string",
+        "'{0}' is not a filter function",
+        Category,
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor PlaceholderOutOfRange = new(
+        "DDB013",
+        "Compiled filter placeholder out of range",
+        "Placeholder {0} is out of range; this compiled filter takes {1} argument(s)",
+        Category,
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
 }

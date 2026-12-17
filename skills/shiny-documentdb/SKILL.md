@@ -202,6 +202,14 @@ triggers:
   - Sql.Avg
   - interpolated filter
   - FilterInterpolatedStringHandler
+  - CompiledFilter
+  - compiled filter
+  - compiled query
+  - CompiledFilterExtensions
+  - DDB010
+  - DDB011
+  - DDB012
+  - DDB013
   - cfg.Table
   - table per type
   - GetDiff
@@ -3109,6 +3117,29 @@ var open = await store.Query<User>()
 
 - An interpolated `$"..."` literal binds to this overload; a plain `string` variable binds to the raw `Where(string)` overload. So pass the raw `?filter=` text as a `string` to parse it, and use `$"..."` only to inject values.
 - Holes are valid only where a literal would appear — comparison RHS, `in (...)` list, or string-function argument (`contains(Email, {fragment})`) — never as a field name. Values coerce to the field's CLR type; a `null` value becomes an `is null` check.
+- String filters are parse-cached by text (and an interpolated filter by its values' types), so a repeated `Where($"…")` skips the parser. **Never build filter text per call** (`"Age >= " + minAge`): every distinct string is a cache miss *and* an injection risk. Use holes.
+- A build-time analyzer checks constant/interpolated `Where` strings and string `CompiledFilter.Create` filters: `DDB010` unknown field, `DDB011` lexer error, `DDB012` unknown function, `DDB013` placeholder past the arity. They're warnings. If generated code triggers one, fix the filter; don't suppress it.
+
+### Compiled filters (`CompiledFilter`) — hot-path predicates
+
+For a predicate that runs often with different values, generate a `static readonly` **compiled filter** rather than a fresh lambda per call. It is translated once (per store) and each call only binds values — the EF Core compiled-query equivalent, but composable: it's just a `Where` clause.
+
+```csharp
+static readonly CompiledFilter<User, int> AdultsOver =
+    CompiledFilter.Create((User u, int minAge) => u.Age >= minAge);           // 1st lambda param = document, rest = args (0–4)
+
+static readonly CompiledFilter<User, int, string> OlderNotNamed =
+    CompiledFilter.Create<User, int, string>("age >= {0} and name != {1}");  // string grammar, positional {n}
+
+var adults = await store.Query<User>().Where(AdultsOver, 18).OrderBy(u => u.Name).Paginate(0, 20).ToList();
+var count = await store.Query<User>().Where(OlderNotNamed, 30, "Bob").Count();
+```
+
+- Arguments behave exactly like captured values: `null` collapses to an `IS NULL` test, a collection argument used as `ids.Contains(u.Id)` becomes `IN`, members of an argument (`r.Min`) are read, enums bind by name when string-stored.
+- Relational providers reuse the lowered predicate (same SQL as the one-off lambda). Every other provider substitutes the values. It is portable, but only faster on relational stores.
+- Arguments that need their value at translation time (a geometry, a Lucene query, a distance, `u.Age > a + 1` arithmetic) and types with field encryption still work but are translated on every call. Pass the computed value as the argument instead (`a + 1` at the call site).
+- Worth it on hot, cheap queries (a primary-key lookup on SQLite is about a third faster). On scans the database dominates, so the gain is mainly fewer allocations. Don't convert every one-off query.
+- A literal `null` filter is ambiguous with these overloads: write `Where((string)null!, …)` if you ever need it.
 
 ### Runtime field projection (string-based Project)
 

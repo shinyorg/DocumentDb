@@ -9,7 +9,7 @@ using Shiny.DocumentDb.Internal.Query;
 
 namespace Shiny.DocumentDb.Internal;
 
-internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery, IStoreBoundQuery where T : class
+internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery, IStoreBoundQuery, ITemplateFilterQuery<T> where T : class
 {
     // The executor is the store itself, or its unit-of-work wrapper — both are IDocumentStores, so an Include inside a
     // unit reads through the unit.
@@ -20,7 +20,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
     readonly JsonSerializerOptions jsonOptions;
     readonly IReadOnlyDictionary<string, ComputedMapping>? computed;
     readonly IReadOnlyList<ComputedMapping> computedList;
-    readonly List<Expression<Func<T, bool>>> wheres = [];
+    readonly List<WhereEntry> wheres = [];
     readonly List<(Expression<Func<T, object>> Selector, bool IsDescending)> orderBys = [];
     int? paginateOffset;
     int? paginateTake;
@@ -119,9 +119,40 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
     public IDocumentQuery<T> Where(Expression<Func<T, bool>> predicate)
     {
         var clone = new DocumentQuery<T>(this);
-        clone.wheres.Add(SpanContainsRewriter.Rewrite(predicate));
+        clone.wheres.Add(new WhereEntry(SpanContainsRewriter.Rewrite(predicate)));
         return clone;
     }
+
+    public IDocumentQuery<T> Where(FilterTemplate<T> template, object?[] values)
+    {
+        var clone = new DocumentQuery<T>(this);
+        clone.wheres.Add(new WhereEntry(template, values));
+        return clone;
+    }
+
+    /// <summary>
+    /// One <c>Where</c> clause: a predicate expression, or a filter template with its values. A template's expression
+    /// is only built when something needs the tree itself (a projection, a grouping, change notification); the SQL
+    /// path binds the values straight into the template's cached IR (<see cref="BuildWhereClause"/>).
+    /// </summary>
+    sealed class WhereEntry
+    {
+        Expression<Func<T, bool>>? expression;
+
+        public WhereEntry(Expression<Func<T, bool>> expression) => this.expression = expression;
+
+        public WhereEntry(FilterTemplate<T> template, object?[] values)
+        {
+            this.Template = template;
+            this.Values = values;
+        }
+
+        public FilterTemplate<T>? Template { get; }
+        public object?[]? Values { get; }
+        public Expression<Func<T, bool>> Expression => this.expression ??= this.Template!.Bind(this.Values!);
+    }
+
+    List<Expression<Func<T, bool>>> WhereExpressions => this.wheres.ConvertAll(w => w.Expression);
 
     public IDocumentQuery<T> IgnoreQueryFilters()
     {
@@ -152,7 +183,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
             .Where(f => !QueryFilter.IsLifted(f.Name, this.ignoreAllFilters, this.ignoredFilterNames));
         foreach (var f in applied)
             effective.Add((Expression<Func<T, bool>>)f.Predicate);
-        effective.AddRange(this.wheres);
+        effective.AddRange(this.WhereExpressions);
 
         // Deliberately not rewritten here: SQL translation applies the rewriters itself, and NotifyOnChange
         // evaluates these against materialized (plaintext) documents, where a ciphertext constant never matches.
@@ -177,7 +208,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         => new GroupedDocumentQuery<T, TKey>(
             this.executor,
             this.jsonTypeInfo,
-            this.wheres,
+            this.WhereExpressions,
             keySelector,
             this.computed,
             this.ignoreAllFilters,
@@ -189,7 +220,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         return new StringGroupedDocumentQuery<T>(
             this.executor,
             this.boundTypeName != null ? null : this.RequireTypeInfo(),
-            this.wheres,
+            this.WhereExpressions,
             keyField,
             this.computed,
             this.ignoreAllFilters,
@@ -235,7 +266,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         return new JoinSideSource<T>(
             this.jsonTypeInfo ?? (JsonTypeInfo<T>)this.jsonOptions.GetTypeInfo(typeof(T)),
             this.executor.Options.ResolveQueryFilters(typeof(T)),
-            [.. this.wheres],
+            this.WhereExpressions,
             this.ignoreAllFilters,
             this.ignoredFilterNames,
             this.computed);
@@ -523,7 +554,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         return new ProjectedDocumentQuery<T, TResult>(
             this.executor,
             this.jsonTypeInfo,
-            this.wheres,
+            this.WhereExpressions,
             this.orderBys,
             selector,
             resultTypeInfo,
@@ -624,7 +655,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         return new JsonProjectionDocumentQuery<T>(
             this.executor,
             typeInfo,
-            this.wheres,
+            this.WhereExpressions,
             this.orderBys,
             provider.JsonObject(pairs),
             projectionParams,
@@ -693,7 +724,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         return new JsonProjectionDocumentQuery<T>(
             this.executor,
             sourceTypeInfo: null,
-            this.wheres,
+            this.WhereExpressions,
             this.orderBys,
             provider.JsonObject(pairs),
             projectionParams,
@@ -1259,6 +1290,12 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
 
     (string? WhereClause, Dictionary<string, object?>? Parameters) BuildWhereClause()
     {
+        // A compiled filter or cached string filter binds its values into IR lowered once per store. A registered
+        // predicate rewriter (field encryption) rewrites expressions, so with one in play every clause takes the
+        // expression path below, where the rewriter sees the bound values.
+        if (this.wheres.Exists(w => w.Template != null) && !DocumentPredicateRewriters.Has(typeof(T)))
+            return this.BuildTemplatedWhereClause();
+
         var effective = this.GetEffectivePredicates();
         if (effective.Count == 0)
             return (null, null);
@@ -1267,6 +1304,41 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         var (ftType, ftMap) = this.ResolveFullText();
         var (clause, parms) = JsonExpressionVisitor.Translate(combined, this.jsonOptions, this.RequireFieldTypeInfo(), this.executor.Provider, this.executor.Options.FunctionRegistry, this.computed, this.TableName, ftType, ftMap, this.ResolveSpatialPaths(), this.ResolveIdJsonPath());
         return (clause, parms);
+    }
+
+    // BuildWhereClause for a query holding at least one filter template: each clause is lowered on its own (a template
+    // from its cached IR) and the results are AND-ed left to right, which is the IR lowering the combined predicate
+    // produces — so the SQL is identical to the expression path's.
+    (string? WhereClause, Dictionary<string, object?>? Parameters) BuildTemplatedWhereClause()
+    {
+        var typeInfo = this.RequireFieldTypeInfo();
+        var registry = this.executor.Options.FunctionRegistry;
+        var spatialPaths = this.ResolveSpatialPaths();
+        var context = new TemplateLoweringContext(this.jsonOptions, typeInfo, registry, this.computed, spatialPaths);
+
+        PredicateNode? combined = null;
+        var filters = this.executor.Options.ResolveQueryFilters(typeof(T))
+            .Where(f => !QueryFilter.IsLifted(f.Name, this.ignoreAllFilters, this.ignoredFilterNames));
+        foreach (var filter in filters)
+            combined = And(combined, ExpressionLowerer.Lower(((Expression<Func<T, bool>>)filter.Predicate).Body, this.jsonOptions, typeInfo, registry, this.computed, spatialPaths));
+
+        foreach (var where in this.wheres)
+        {
+            var node = where.Template?.Lowered(context) is { } lowered
+                ? TemplateBinder.Bind(lowered, where.Values!, this.jsonOptions)
+                : ExpressionLowerer.Lower(where.Expression.Body, this.jsonOptions, typeInfo, registry, this.computed, spatialPaths);
+            combined = And(combined, node);
+        }
+
+        if (this.ResolveIdJsonPath() is { } idJsonPath)
+            combined = IdColumnRewriter.Rewrite(combined!, idJsonPath);
+
+        var (ftType, ftMap) = this.ResolveFullText();
+        var (clause, parms) = SqlPredicateEmitter.Emit(combined!, this.executor.Provider, this.TableName, ftType, ftMap);
+        return (clause, parms);
+
+        static PredicateNode And(PredicateNode? left, PredicateNode right)
+            => left == null ? right : new LogicalNode(LogicalOp.And, left, right);
     }
 
     /// <summary>

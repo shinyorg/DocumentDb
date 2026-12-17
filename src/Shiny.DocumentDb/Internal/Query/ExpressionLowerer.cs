@@ -32,6 +32,49 @@ static class ExpressionLowerer
         IReadOnlySet<string>? spatialPaths = null)
         => new Lowerer(jsonOptions, rootTypeInfo, registry, computed, spatialPaths).LowerPredicate(SpanContainsRewriter.Rewrite(body), ElementScope.Root);
 
+    /// <summary>
+    /// Lowers a filter template once for reuse: <paramref name="slots"/> are the template's argument parameters, which
+    /// lower to <see cref="ParameterNode"/> (and the slot-aware IN / null-comparison nodes) instead of captured values.
+    /// <see cref="TemplateBinder"/> turns the result back into exactly the IR <see cref="Lower"/> produces for the same
+    /// predicate with the argument values captured. Throws <see cref="TemplateNotLowerableException"/> when a slot sits
+    /// where lowering needs its value (a geometry, a Lucene query, folded arithmetic); any other exception means the
+    /// predicate itself is unsupported, which the caller surfaces by lowering the bound expression normally.
+    /// </summary>
+    public static PredicateNode LowerTemplate(
+        Expression body,
+        IReadOnlyDictionary<ParameterExpression, int> slots,
+        JsonSerializerOptions jsonOptions,
+        JsonTypeInfo? rootTypeInfo,
+        FunctionTranslationRegistry? registry = null,
+        IReadOnlyDictionary<string, ComputedMapping>? computed = null,
+        IReadOnlySet<string>? spatialPaths = null)
+        => new Lowerer(jsonOptions, rootTypeInfo, registry, computed, spatialPaths, slots: slots).LowerPredicate(SpanContainsRewriter.Rewrite(body), ElementScope.Root);
+
+    /// <summary>
+    /// The value lowering binds for a captured constant: an enum whose property serializes as a string becomes that
+    /// member name, everything else passes through (the emitter normalizes the rest).
+    /// </summary>
+    internal static object? NormalizeConstant(object? value, JsonSerializerOptions jsonOptions)
+        => value is Enum e && EnumJsonStorage.TryGetJsonString(e, jsonOptions, out var s) ? s : value;
+
+    /// <summary>A raw enum or numeric value as the JSON member name of <paramref name="enumType"/>, or null when it has none.</summary>
+    internal static string? ToEnumJsonString(object? raw, Type enumType, JsonSerializerOptions jsonOptions)
+    {
+        if (raw == null)
+            return null;
+        Enum e;
+        if (raw is Enum en)
+        {
+            e = en;
+        }
+        else
+        {
+            try { e = (Enum)Enum.ToObject(enumType, raw); }
+            catch (ArgumentException) { return null; }
+        }
+        return EnumJsonStorage.TryGetJsonString(e, jsonOptions, out var s) ? s : null;
+    }
+
     /// <summary>Lowers a scalar value expression (e.g. a projected field or function) into a <see cref="ValueNode"/>.</summary>
     public static ValueNode LowerValue(
         Expression body,
@@ -74,9 +117,38 @@ static class ExpressionLowerer
         FunctionTranslationRegistry? registry,
         IReadOnlyDictionary<string, ComputedMapping>? computed = null,
         IReadOnlySet<string>? spatialPaths = null,
-        IReadOnlyDictionary<ParameterExpression, JoinSide>? sides = null)
+        IReadOnlyDictionary<ParameterExpression, JoinSide>? sides = null,
+        IReadOnlyDictionary<ParameterExpression, int>? slots = null)
     {
         readonly HashSet<string> expandingComputed = new(StringComparer.Ordinal);
+
+        // A member chain (possibly empty) rooted at a template argument, through any casts: the argument's value, read
+        // at bind time. Null outside template lowering, and for anything not rooted at a slot.
+        ParameterNode? Slot(Expression expr)
+        {
+            if (slots == null)
+                return null;
+
+            var members = new List<System.Reflection.MemberInfo>();
+            var current = ClosureValueExtractor.StripConvert(expr);
+            while (current is MemberExpression { Expression: { } inner } m)
+            {
+                members.Add(m.Member);
+                current = ClosureValueExtractor.StripConvert(inner);
+            }
+            if (current is not ParameterExpression p || !slots.TryGetValue(p, out var slot))
+                return null;
+
+            members.Reverse();
+            return new ParameterNode(slot, [.. members]);
+        }
+
+        // Lowering collapses a comparison with a captured null into a null test only when the operand is the bare
+        // captured member (ClosureValueExtractor.IsNullConstant does not look through a cast) — mirror that exactly.
+        ParameterNode? CollapsibleSlot(Expression operand)
+            => operand is ParameterExpression or MemberExpression ? this.Slot(operand) : null;
+
+        static TemplateNotLowerableException NotLowerable(string reason) => new(reason);
 
         // A typed member chain (x.Address.City, x.Items.Count, Enumerable.Any(x.Items, …)) can only be
         // resolved to a JSON path through the document type's metadata. A schema-free collection has none —
@@ -114,8 +186,7 @@ static class ExpressionLowerer
         // When an enum property serializes as a string (a JsonStringEnumConverter is in effect), the stored JSON
         // holds the member name — so bind the enum constant as that same string, and extract the field as text
         // instead of letting the provider cast it to an integer. Numeric-stored enums are untouched.
-        object? NormalizeConstant(object? value)
-            => value is Enum e && EnumJsonStorage.TryGetJsonString(e, jsonOptions, out var s) ? s : value;
+        object? NormalizeConstant(object? value) => ExpressionLowerer.NormalizeConstant(value, jsonOptions);
 
         Type FieldClrType(Type clrType)
             => EnumJsonStorage.SerializesAsString(clrType, jsonOptions) ? typeof(string) : clrType;
@@ -144,6 +215,10 @@ static class ExpressionLowerer
 
                 case MethodCallExpression m:
                     return this.LowerPredicateMethod(m, scope);
+
+                // A bare bool template argument.
+                case ParameterExpression when this.Slot(expr) is { } boolSlot:
+                    return new BoolValueNode(boolSlot);
 
                 // Bare bool member / constant / schema-free field used directly as a predicate.
                 case MemberExpression or ConstantExpression or DocumentFieldExpression:
@@ -178,6 +253,27 @@ static class ExpressionLowerer
             if (ClosureValueExtractor.IsNullConstant(node.Left))
                 return this.LowerNullCheck(node.Right, node.NodeType == ExpressionType.Equal, scope);
 
+            // A template argument may be null at bind time: keep both outcomes, and let the binder pick.
+            if (slots != null)
+            {
+                var rightSlot = this.CollapsibleSlot(node.Right);
+                var leftSlot = this.CollapsibleSlot(node.Left);
+                if (rightSlot != null && leftSlot != null)
+                    throw NotLowerable("a comparison between two template arguments");
+                if (rightSlot != null || leftSlot != null)
+                {
+                    var other = rightSlot != null ? node.Left : node.Right;
+                    var nonNull = this.LowerNonNullComparison(node, scope);
+                    var whenNull = this.LowerNullCheck(other, node.NodeType == ExpressionType.Equal, scope);
+                    return new SlotNullableCompareNode((rightSlot ?? leftSlot)!, nonNull, whenNull);
+                }
+            }
+
+            return this.LowerNonNullComparison(node, scope);
+        }
+
+        PredicateNode LowerNonNullComparison(BinaryExpression node, ElementScope scope)
+        {
             // Enum-as-string: when one operand is a string-stored enum property, the C# compiler has already
             // folded the other operand (an enum literal) to its underlying numeric constant, so bind that
             // constant as the enum's JSON member name instead — and the field lowers to text extraction via
@@ -216,7 +312,7 @@ static class ExpressionLowerer
         Type? StringStoredEnumFieldType(Expression operand)
         {
             var e = ClosureValueExtractor.StripConvert(operand);
-            if (e is MemberExpression m && !ClosureValueExtractor.TryExtractCapturedValue(m, out _))
+            if (e is MemberExpression m && !ClosureValueExtractor.TryExtractCapturedValue(m, out _) && this.Slot(m) == null)
             {
                 var t = Nullable.GetUnderlyingType(m.Type) ?? m.Type;
                 if (t.IsEnum && EnumJsonStorage.SerializesAsString(t, jsonOptions))
@@ -231,27 +327,14 @@ static class ExpressionLowerer
         ValueNode LowerEnumConstant(Expression operand, Type enumType, ElementScope scope)
         {
             var e = ClosureValueExtractor.StripConvert(operand);
+            if (this.Slot(e) is { } slot)
+                return slot with { EnumType = enumType };
             if (TryExtractConstantValue(e, out var raw) && ToEnumJsonString(raw, enumType) is { } s)
                 return new ConstantNode(s);
             return this.LowerValue(operand, scope);
         }
 
-        string? ToEnumJsonString(object? raw, Type enumType)
-        {
-            if (raw == null)
-                return null;
-            Enum e;
-            if (raw is Enum en)
-            {
-                e = en;
-            }
-            else
-            {
-                try { e = (Enum)Enum.ToObject(enumType, raw); }
-                catch (ArgumentException) { return null; }
-            }
-            return EnumJsonStorage.TryGetJsonString(e, jsonOptions, out var s) ? s : null;
-        }
+        string? ToEnumJsonString(object? raw, Type enumType) => ExpressionLowerer.ToEnumJsonString(raw, enumType, jsonOptions);
 
         PredicateNode LowerNullCheck(Expression target, bool isNull, ElementScope scope)
         {
@@ -318,7 +401,8 @@ static class ExpressionLowerer
                     _ => LikeKind.EndsWith
                 };
                 var target = this.LowerValue(node.Object, scope);
-                var arg = ExtractValue(node.Arguments[0]);
+                // A template argument rides in the LikeNode as its ParameterNode; the binder swaps in the value.
+                var arg = (object?)this.Slot(node.Arguments[0]) ?? ExtractValue(node.Arguments[0]);
                 return new LikeNode(target, arg, kind);
             }
 
@@ -438,6 +522,9 @@ static class ExpressionLowerer
 
         PredicateNode LowerIn(Expression collectionExpr, Expression itemExpr, ElementScope scope)
         {
+            if (this.Slot(collectionExpr) is { } slot)
+                return new SlotInNode(this.LowerValue(itemExpr, scope), slot, collectionExpr.ToString());
+
             if (ExtractValue(collectionExpr) is not System.Collections.IEnumerable enumerable || enumerable is string)
                 throw new NotSupportedException($"'Contains' requires a constant collection of values, found '{collectionExpr}'.");
 
@@ -450,6 +537,11 @@ static class ExpressionLowerer
 
         public ValueNode LowerValue(Expression expr, ElementScope scope)
         {
+            // A template argument (or a member of one) is a value bound later — never a document path, which is what
+            // the member-chain resolution below would otherwise make of a parameter-rooted chain.
+            if (this.Slot(expr) is { } slot)
+                return slot;
+
             // (int)x.Ref.Value — a cast of a C# union's value to one of its cases: the union property's own path,
             // typed as the case so it compares (and extracts) as that type rather than as object.
             if (UnionSupport.CastCaseType(expr) is { } caseType)
@@ -497,6 +589,8 @@ static class ExpressionLowerer
                 {
                     var left = this.LowerValue(b.Left, scope);
                     var right = this.LowerValue(b.Right, scope);
+                    if (left is ConstantNode or ParameterNode && right is ConstantNode or ParameterNode && (left is ParameterNode || right is ParameterNode))
+                        throw NotLowerable("arithmetic over template arguments, which lowering folds to a constant");
                     // Arithmetic over captured values alone (year - 1) is a constant the caller could have computed —
                     // fold it, so a provider without arithmetic support never sees an ArithmeticNode it didn't need.
                     return left is ConstantNode && right is ConstantNode
@@ -744,7 +838,7 @@ static class ExpressionLowerer
             // Collections referenced inside an element body are not supported (no nested-root context),
             // matching the original visitor; resolve against the root document.
             var chain = BuildMemberChainFromRoot(collectionExpr, out var root);
-            if (chain == null)
+            if (chain == null || (root != null && slots != null && slots.ContainsKey(root)))
                 throw new NotSupportedException($"Collection expression '{collectionExpr}' is not supported.");
             var (typeInfo, source) = this.Root(root, chain[0]);
             return (JsonPropertyNameResolver.BuildJsonPath(jsonOptions, typeInfo, chain), source);

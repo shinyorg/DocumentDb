@@ -196,7 +196,9 @@ public abstract class WhereStringTestsBase : IDisposable
 
     [Fact]
     public void UnknownFieldThrows()
+#pragma warning disable DDB010 // the unknown field is the point of the test
         => Assert.Throws<ArgumentException>(() => this.store.Query(ctx.User).Where("Nope == 1", ctx.User));
+#pragma warning restore DDB010
 
     [Fact]
     public void SyntaxErrorThrows()
@@ -204,7 +206,7 @@ public abstract class WhereStringTestsBase : IDisposable
 
     [Fact]
     public void NullFilterThrows()
-        => Assert.Throws<ArgumentNullException>(() => this.store.Query(ctx.User).Where(null!, ctx.User));
+        => Assert.Throws<ArgumentNullException>(() => this.store.Query(ctx.User).Where((string)null!, ctx.User));
 
     [Fact]
     public void EmptyOrWhitespaceFilterThrows()

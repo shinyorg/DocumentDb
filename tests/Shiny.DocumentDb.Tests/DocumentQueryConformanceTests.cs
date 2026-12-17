@@ -25,6 +25,100 @@ public abstract class DocumentQueryConformanceTestsBase(IDocumentStoreFixture fi
         return store;
     }
 
+    // ── Compiled filters & the string parse cache ───────────────────────
+    // A compiled filter lowers once and rebinds per call on relational stores, and substitutes its values on every
+    // other provider — either way each application must see its own values, never a previous call's.
+
+    static readonly CompiledFilter<User, int> AgeAtLeast = CompiledFilter.Create((User u, int min) => u.Age >= min);
+    static readonly CompiledFilter<User, int, int> AgeBetween = CompiledFilter.Create((User u, int min, int max) => u.Age >= min && u.Age <= max);
+    static readonly CompiledFilter<User, string?> EmailIs = CompiledFilter.Create((User u, string? email) => u.Email == email);
+    static readonly CompiledFilter<User, string?> EmailIsNot = CompiledFilter.Create((User u, string? email) => u.Email != email);
+    static readonly CompiledFilter<User, List<string>> NameIn = CompiledFilter.Create((User u, List<string> names) => names.Contains(u.Name));
+    static readonly CompiledFilter<User, AgeRange> AgeInRange = CompiledFilter.Create((User u, AgeRange r) => u.Age >= r.Min && u.Age <= r.Max);
+    static readonly CompiledFilter<User, int, string> StringAgeAndName = CompiledFilter.Create<User, int, string>("age >= {0} and name != {1}");
+
+    public sealed record AgeRange(int Min, int Max);
+
+    static string[] Ids(IEnumerable<User> users) => users.Select(u => u.Id).Order().ToArray();
+
+    [Fact]
+    public async Task CompiledFilter_RebindsEachCall()
+    {
+        var store = await this.Seeded();
+        using var _ = (IDisposable)store;
+
+        Assert.Equal(["u2", "u3"], Ids(await store.Query<User>().Where(AgeAtLeast, 40).ToList()));
+        Assert.Equal(["u1", "u2", "u3"], Ids(await store.Query<User>().Where(AgeAtLeast, 30).ToList()));
+        Assert.Equal(["u1", "u2"], Ids(await store.Query<User>().Where(AgeBetween, 25, 45).ToList()));
+        Assert.Equal(["u2"], Ids(await store.Query<User>().Where(AgeInRange, new AgeRange(35, 45)).ToList()));
+    }
+
+    [Fact]
+    public async Task CompiledFilter_NullArgumentCollapsesToNullTest()
+    {
+        var store = await this.Seeded();
+        using var _ = (IDisposable)store;
+
+        Assert.Equal(["u3"], Ids(await store.Query<User>().Where(EmailIs, null).ToList()));
+        Assert.Equal(["u1"], Ids(await store.Query<User>().Where(EmailIs, "a@x.com").ToList()));
+        Assert.Equal(["u1", "u2", "u4"], Ids(await store.Query<User>().Where(EmailIsNot, null).ToList()));
+        Assert.Equal(["u2", "u3", "u4"], Ids(await store.Query<User>().Where(EmailIsNot, "a@x.com").ToList()));
+    }
+
+    [Fact]
+    public async Task CompiledFilter_CollectionArgumentIsAnInSet()
+    {
+        var store = await this.Seeded();
+        using var _ = (IDisposable)store;
+
+        Assert.Equal(["u1", "u4"], Ids(await store.Query<User>().Where(NameIn, ["Alice", "Dave"]).ToList()));
+        Assert.Equal(["u2"], Ids(await store.Query<User>().Where(NameIn, ["Bob"]).ToList()));
+        Assert.Empty(await store.Query<User>().Where(NameIn, []).ToList());
+    }
+
+    [Fact]
+    public async Task CompiledFilter_ComposesWithBuilderAndTerminals()
+    {
+        var store = await this.Seeded();
+        using var _ = (IDisposable)store;
+
+        var page = await store.Query<User>()
+            .Where(AgeAtLeast, 30)
+            .Where(x => x.Name != "Bob")
+            .OrderByDescending(x => x.Age)
+            .Paginate(0, 1)
+            .ToList();
+        Assert.Equal("u3", Assert.Single(page).Id);
+        Assert.Equal(3, await store.Query<User>().Where(AgeAtLeast, 30).Count());
+        Assert.True(await store.Query<User>().Where(AgeAtLeast, 50).Any());
+        Assert.False(await store.Query<User>().Where(AgeAtLeast, 51).Any());
+    }
+
+    [Fact]
+    public async Task CompiledFilter_StringForm_RebindsEachCall()
+    {
+        var store = await this.Seeded();
+        using var _ = (IDisposable)store;
+
+        Assert.Equal(["u2", "u3"], Ids(await store.Query<User>().Where(StringAgeAndName, 30, "Alice").ToList()));
+        Assert.Equal(["u1", "u3", "u4"], Ids(await store.Query<User>().Where(StringAgeAndName, 20, "Bob").ToList()));
+    }
+
+    [Fact]
+    public async Task InterpolatedWhere_ReusedFilterSeesNewValues()
+    {
+        var store = await this.Seeded();
+        using var _ = (IDisposable)store;
+
+        foreach (var (min, expected) in new[] { (40, new[] { "u2", "u3" }), (20, new[] { "u1", "u2", "u3", "u4" }), (50, new[] { "u3" }) })
+            Assert.Equal(expected, Ids(await store.Query<User>().Where($"age >= {min}").ToList()));
+
+        string? email = null;
+        Assert.Equal(["u3"], Ids(await store.Query<User>().Where($"email == {email}").ToList()));
+        email = "b@x.com";
+        Assert.Equal(["u2"], Ids(await store.Query<User>().Where($"email == {email}").ToList()));
+    }
+
     // ── Builder semantics ───────────────────────────────────────────────
 
     [Fact]

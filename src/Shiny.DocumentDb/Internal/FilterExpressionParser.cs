@@ -84,6 +84,27 @@ static class FilterExpressionParser
         return Expression.Lambda<Func<T, bool>>(body, parameter);
     }
 
+    /// <summary>One interpolation placeholder as the parser bound it: the coerced value it embedded as a constant,
+    /// the argument it came from, the type it was coerced to, and where it sits (for coercion errors at bind time).</summary>
+    internal readonly record struct PlaceholderUse(object Value, int ArgIndex, Type Type, int Position);
+
+    /// <summary>
+    /// <see cref="Parse{T}(string, IReadOnlyList{object?}?, JsonTypeInfo{T}, IReadOnlyDictionary{string, ComputedMapping}?)"/>,
+    /// also reporting every placeholder it bound into a single constant. <c>Reusable</c> is false when a placeholder
+    /// was read some other way (a geometry, a Lucene query, a distance), where the parse depends on its value.
+    /// </summary>
+    internal static (Expression<Func<T, bool>> Lambda, List<PlaceholderUse> Uses, bool Reusable) ParseRecording<T>(
+        string filter, IReadOnlyList<object?> args, JsonTypeInfo<T> jsonTypeInfo,
+        IReadOnlyDictionary<string, ComputedMapping>? computed) where T : class
+    {
+        var tokens = Lexer.Tokenize(filter);
+        var parameter = Expression.Parameter(typeof(T), "x");
+        var uses = new List<PlaceholderUse>();
+        var parser = new Parser(tokens, args, new JsonTypeInfoFieldBinder<T>(parameter, jsonTypeInfo, computed), uses);
+        var body = parser.ParseExpression();
+        return (Expression.Lambda<Func<T, bool>>(body, parameter), uses, !parser.ReadPlaceholderValue);
+    }
+
     // ── Schema-free entry points ────────────────────────────────────
     // Same grammar, same IR, different field resolution: paths become DocumentFieldExpression instead of a
     // CLR member chain, and a `path:type` suffix is accepted where nothing else pins the type.
@@ -355,14 +376,19 @@ static class FilterExpressionParser
         readonly List<Token> tokens;
         readonly IReadOnlyList<object?>? args;
         readonly IFieldBinder binder;
+        readonly List<PlaceholderUse>? uses;
         int pos;
 
-        public Parser(List<Token> tokens, IReadOnlyList<object?>? args, IFieldBinder binder)
+        public Parser(List<Token> tokens, IReadOnlyList<object?>? args, IFieldBinder binder, List<PlaceholderUse>? uses = null)
         {
             this.tokens = tokens;
             this.args = args;
             this.binder = binder;
+            this.uses = uses;
         }
+
+        /// <summary>True once a placeholder's value shaped the parse beyond one constant (see <see cref="ParseRecording{T}"/>).</summary>
+        public bool ReadPlaceholderValue { get; private set; }
 
         Token Current => this.tokens[this.pos];
 
@@ -936,7 +962,10 @@ static class FilterExpressionParser
             // An interpolated placeholder already carries a CLR type, so a schema-free field infers straight
             // from it — no CoerceLiteral round-trip through text.
             var t = this.binder.LiteralType(leafType, raw.GetType());
-            return (CoercePlaceholder(raw, t, token.Position), false, t);
+            var coerced = CoercePlaceholder(raw, t, token.Position);
+            if (coerced is not null)
+                this.uses?.Add(new PlaceholderUse(coerced, index, t, token.Position));
+            return (coerced, false, t);
         }
 
         // Mirrors ParseArg's literal typing: an integer that fits int stays an int, everything else is double.
@@ -997,6 +1026,7 @@ static class FilterExpressionParser
                 var index = int.Parse(token.Text, CultureInfo.InvariantCulture);
                 if (this.args is null || index < 0 || index >= this.args.Count)
                     throw Error($"Interpolation argument {index} is missing", token.Position);
+                this.ReadPlaceholderValue = true;
                 return this.args[index] switch
                 {
                     Geometry g => g,
@@ -1036,6 +1066,7 @@ static class FilterExpressionParser
                 var index = int.Parse(token.Text, CultureInfo.InvariantCulture);
                 if (this.args is null || index < 0 || index >= this.args.Count || this.args[index] is null)
                     throw Error("The Lucene query argument is missing", token.Position);
+                this.ReadPlaceholderValue = true;
                 return this.args[index]!.ToString()!;
             }
             throw Error("A lucene query must be a string literal or an interpolated {value}", token.Position);
@@ -1055,6 +1086,7 @@ static class FilterExpressionParser
                 var index = int.Parse(token.Text, CultureInfo.InvariantCulture);
                 if (this.args is null || index < 0 || index >= this.args.Count || this.args[index] is null)
                     throw Error("The WithinDistance meters argument is missing", token.Position);
+                this.ReadPlaceholderValue = true;
                 return Convert.ToDouble(this.args[index], CultureInfo.InvariantCulture);
             }
             throw Error("WithinDistance expects a numeric meters argument", token.Position);
@@ -1212,7 +1244,7 @@ static class FilterExpressionParser
     /// the field type — is a no-op; strings route through <see cref="CoerceLiteral"/> (handling Guid,
     /// DateTime, enum, numeric parsing), and remaining mismatches fall back to <see cref="Convert.ChangeType(object, Type, IFormatProvider)"/>.
     /// </summary>
-    static object? CoercePlaceholder(object value, Type leafType, int position)
+    internal static object? CoercePlaceholder(object value, Type leafType, int position)
     {
         var underlying = Nullable.GetUnderlyingType(leafType) ?? leafType;
         if (underlying.IsInstanceOfType(value))

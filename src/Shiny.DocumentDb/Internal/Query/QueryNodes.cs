@@ -151,3 +151,24 @@ sealed record FullTextMatchNode(string JsonPath, FullText.FtQuery Query) : Predi
 /// <summary>Relevance score of a mapped full-text field against a Lucene query — <c>DocumentFunctions.LuceneScore</c>,
 /// for use in <c>OrderBy</c>/projections. Rendered by the provider's full-text score seam (BM25, ts_rank, …).</summary>
 sealed record FullTextScoreNode(string JsonPath, FullText.FtQuery Query) : ValueNode;
+
+// ── Template slots (compiled filters) ───────────────────────────────────────
+// Produced only when a filter template is lowered once for reuse (FilterTemplate). Every slot node is replaced by
+// TemplateBinder before an emitter sees the tree, so the bound IR is exactly what lowering the same predicate with
+// those values captured would have produced — no emitter knows these nodes exist.
+
+/// <summary>
+/// A template argument: slot <see cref="Slot"/>'s value, read through <see cref="Path"/> (members of the argument,
+/// outermost last — <c>f.Range.Min</c> is <c>[Range, Min]</c>). <see cref="EnumType"/> is set when the value is
+/// compared against a string-stored enum field, and binds as that enum's JSON member name.
+/// </summary>
+sealed record ParameterNode(int Slot, System.Reflection.MemberInfo[] Path, Type? EnumType = null) : ValueNode;
+
+/// <summary>
+/// A comparison with a template argument that lowering collapses to a null test when the captured value is null.
+/// Binds to <see cref="WhenNull"/> for a null argument and to <see cref="NonNull"/> otherwise.
+/// </summary>
+sealed record SlotNullableCompareNode(ParameterNode Argument, PredicateNode NonNull, PredicateNode WhenNull) : PredicateNode;
+
+/// <summary>An <c>IN</c> test whose value set is a template argument, expanded into an <see cref="InNode"/> at bind time.</summary>
+sealed record SlotInNode(ValueNode Item, ParameterNode Values, string CollectionText) : PredicateNode;

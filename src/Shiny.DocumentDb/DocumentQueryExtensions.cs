@@ -83,7 +83,7 @@ public static class DocumentQueryExtensions
     /// <see cref="IDocumentQuery{T}.QueryTypeInfo"/> (resolved when the query was created). Throws if
     /// neither is available.
     /// </summary>
-    static JsonTypeInfo<T> ResolveTypeInfo<T>(IDocumentQuery<T> query, JsonTypeInfo<T>? provided) where T : class
+    internal static JsonTypeInfo<T> ResolveTypeInfo<T>(IDocumentQuery<T> query, JsonTypeInfo<T>? provided) where T : class
         => provided
            ?? query.QueryTypeInfo
            ?? throw new InvalidOperationException(
@@ -146,7 +146,7 @@ public static class DocumentQueryExtensions
         ArgumentNullException.ThrowIfNull(query);
         ArgumentException.ThrowIfNullOrWhiteSpace(filter);
 
-        return query.Where(Internal.FilterExpressionParser.Parse(filter, ResolveTypeInfo(query, jsonTypeInfo), ResolveComputed(query)));
+        return Internal.Query.FilterTemplateCache.Where(query, filter, null, ResolveTypeInfo(query, jsonTypeInfo), ResolveComputed(query));
     }
 
     /// <summary>
@@ -176,7 +176,7 @@ public static class DocumentQueryExtensions
         ArgumentNullException.ThrowIfNull(query);
 
         var info = ResolveTypeInfo(query, jsonTypeInfo);
-        return query.Where(Internal.FilterExpressionParser.Parse(filter.Filter, filter.Arguments, info, ResolveComputed(query)));
+        return Internal.Query.FilterTemplateCache.Where(query, filter.Filter, filter.Arguments, info, ResolveComputed(query));
     }
 
     /// <summary>
@@ -449,7 +449,7 @@ public static class DocumentQueryExtensions
             : null;
 
     /// <summary>The computed-property lookup for the query's type, if it exposes one (used by the string helpers).</summary>
-    static IReadOnlyDictionary<string, Internal.ComputedMapping>? ResolveComputed<T>(IDocumentQuery<T> query) where T : class
+    internal static IReadOnlyDictionary<string, Internal.ComputedMapping>? ResolveComputed<T>(IDocumentQuery<T> query) where T : class
         => (query as Internal.IComputedAwareQuery)?.ComputedLookup;
 
     /// <summary>
