@@ -13,7 +13,10 @@ namespace Shiny.DocumentDb;
 /// </summary>
 public static class UniqueIndexKeys
 {
-    const char Separator = '';
+    // Parts are joined with the unit separator; any separator or escape character inside a part is prefixed
+    // with the escape character, so ("a\u001Fsb") and ("a", "b") can never produce the same key.
+    const char Separator = '\u001F';
+    const char Escape = '\u001E';
 
     /// <summary>
     /// The entries <paramref name="document"/> occupies across <paramref name="indexes"/> — one per index whose
@@ -99,7 +102,10 @@ public static class UniqueIndexKeys
 
     static string? BuildKey(string typeName, UniqueIndexMapping index, JsonElement root, JsonSerializerOptions jsonOptions)
     {
-        var sb = new StringBuilder(typeName).Append(Separator).Append(index.Name);
+        var sb = new StringBuilder();
+        AppendEscaped(sb, typeName);
+        sb.Append(Separator);
+        AppendEscaped(sb, index.Name);
         foreach (var path in index.GetJsonPaths(jsonOptions))
         {
             if (!TryNavigate(root, path, out var value))
@@ -109,7 +115,8 @@ public static class UniqueIndexKeys
             switch (value.ValueKind)
             {
                 case JsonValueKind.String:
-                    sb.Append('s').Append(value.GetString());
+                    sb.Append('s');
+                    AppendEscaped(sb, value.GetString()!);
                     break;
                 case JsonValueKind.Number:
                     sb.Append('n').Append(CanonicalNumber(value));
@@ -125,6 +132,16 @@ public static class UniqueIndexKeys
             }
         }
         return sb.ToString();
+    }
+
+    static void AppendEscaped(StringBuilder sb, string part)
+    {
+        foreach (var c in part)
+        {
+            if (c is Separator or Escape)
+                sb.Append(Escape);
+            sb.Append(c);
+        }
     }
 
     // Equal numbers must share a key however they are spelled: 1.50, 1.5 and 15e-1 are one value, and a backend that

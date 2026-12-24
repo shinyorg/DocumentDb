@@ -18,6 +18,12 @@ namespace Shiny.DocumentDb.Firestore;
 /// <c>Where</c>/<c>OrderBy</c> push down. Optimistic concurrency uses a Firestore transaction guarded on the
 /// mapped version field; change notifications ride native snapshot listeners.
 /// </summary>
+/// <remarks>
+/// Numbers are stored as Firestore's native numeric types, which is what lets them index, range-compare and order: a
+/// whole number that fits in 64 bits is an integer, and any other number is a 64-bit double. A <see cref="decimal"/>
+/// (or an integer beyond <see cref="long"/>) therefore keeps only about 15–17 significant digits. Store such values as
+/// strings (for example with a JSON converter) when every digit matters.
+/// </remarks>
 public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IChangeFeedDocumentStore, IUnitOfWorkEngine, IDisposable
 {
     /// <inheritdoc />
@@ -497,37 +503,42 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
             return;
         }
 
-        var snap = await docRef.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
         await this.SyncBlobsAsync<T>(id, typeName, this.PrepareBlobs(patch), prune: false, cancellationToken).ConfigureAwait(false);
 
-        if (!snap.Exists)
+        // Read and write in one transaction, so a concurrent writer between the read and the write retries this upsert
+        // instead of being overwritten; the insert branch uses Create, which can never replace a document.
+        var expected = versionMapping?.GetVersion(patch) ?? 0;
+        var inserted = false;
+        await this.db.RunTransactionAsync(async tx =>
         {
-            versionMapping?.SetVersion(patch, 1);
-            var patchJson = StripNullProperties(Serialize(patch, typeInfo, this.jsonOptions));
-            var map = FirestoreDocument.BuildMap(patchJson, typeName, now, now);
-            this.Log($"Firestore UPSERT (insert) {this.ResolveCollectionName<T>()}/{id}");
-            await docRef.SetAsync(map, SetOptions.Overwrite, cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            if (versionMapping != null)
+            var snap = await tx.GetSnapshotAsync(docRef, cancellationToken).ConfigureAwait(false);
+            inserted = !snap.Exists;
+            if (inserted)
             {
-                var expectedVersion = versionMapping.GetVersion(patch);
-                var storedVersion = ReadVersion(snap, versionMapping.JsonPath);
-                if (expectedVersion > 0 && storedVersion != expectedVersion)
-                    throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
-                versionMapping.SetVersion(patch, storedVersion + 1);
+                versionMapping?.SetVersion(patch, 1);
+                var patchJson = StripNullProperties(Serialize(patch, typeInfo, this.jsonOptions));
+                this.Log($"Firestore UPSERT (insert) {this.ResolveCollectionName<T>()}/{id}");
+                tx.Create(docRef, FirestoreDocument.BuildMap(patchJson, typeName, now, now));
             }
+            else
+            {
+                if (versionMapping != null)
+                {
+                    var storedVersion = ReadVersion(snap, versionMapping.JsonPath);
+                    if (expected > 0 && storedVersion != expected)
+                        throw new ConcurrencyException(typeName, id, expected, storedVersion);
+                    versionMapping.SetVersion(patch, storedVersion + 1);
+                }
 
-            var patchJson = StripNullProperties(Serialize(patch, typeInfo, this.jsonOptions));
-            var createdAt = FirestoreDocument.ReadTimestamps(snap.ToDictionary()).CreatedAt?.UtcDateTime ?? now;
-            var merged = MergeJson(FirestoreDocument.MapToJson(snap.ToDictionary()), patchJson);
-            var map = FirestoreDocument.BuildMap(merged, typeName, createdAt, now);
-            this.Log($"Firestore UPSERT (merge) {this.ResolveCollectionName<T>()}/{id}");
-            await docRef.SetAsync(map, SetOptions.Overwrite, cancellationToken).ConfigureAwait(false);
-        }
+                var patchJson = StripNullProperties(Serialize(patch, typeInfo, this.jsonOptions));
+                var createdAt = FirestoreDocument.ReadTimestamps(snap.ToDictionary()).CreatedAt?.UtcDateTime ?? now;
+                var merged = MergeJson(FirestoreDocument.MapToJson(snap.ToDictionary()), patchJson);
+                this.Log($"Firestore UPSERT (merge) {this.ResolveCollectionName<T>()}/{id}");
+                tx.Set(docRef, FirestoreDocument.BuildMap(merged, typeName, createdAt, now), SetOptions.Overwrite);
+            }
+        }, ContendedTransaction, cancellationToken).ConfigureAwait(false);
 
-        this.StampWritten(patch, typeInfo, now, inserted: !snap.Exists);
+        this.StampWritten(patch, typeInfo, now, inserted);
         await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(patch), cancellationToken).ConfigureAwait(false);
     }
 
@@ -558,18 +569,45 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
             return written > 0;
         }
 
-        var snap = await docRef.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
-        if (!snap.Exists || !this.StoredPassesFilters(snap, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse(FirestoreDocument.MapToJson(snap.ToDictionary()))!.AsObject();
-        Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-        var createdAt = FirestoreDocument.ReadTimestamps(snap.ToDictionary()).CreatedAt?.UtcDateTime ?? DateTime.UtcNow;
-        var map = FirestoreDocument.BuildMap(node.ToJsonString(), typeName, createdAt, DateTime.UtcNow);
-
         this.Log($"Firestore SET PROPERTY {this.ResolveCollectionName<T>()}/{resolvedId} Path={jsonPath}");
-        await docRef.SetAsync(map, SetOptions.Overwrite, cancellationToken).ConfigureAwait(false);
-        return true;
+        return await this.MutateStoredAsync(
+            docRef,
+            typeName,
+            snap => this.StoredPassesFilters(snap, typeInfo),
+            body => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(body, jsonPath, value, this.jsonOptions),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    // Transactions that several writers may race on one document: Firestore aborts all but one and the SDK re-runs the
+    // rest, so allow more re-runs than the SDK default of five before giving up.
+    static readonly TransactionOptions ContendedTransaction = TransactionOptions.ForMaxAttempts(16);
+
+    // Read-modify-write of one stored body inside a Firestore transaction: a concurrent write to the document between
+    // the read and the write aborts and retries this one against the new body, so no update is lost. Returns false
+    // when the document is missing or not eligible.
+    async Task<bool> MutateStoredAsync(
+        DocumentReference docRef,
+        string typeName,
+        Func<DocumentSnapshot, bool> eligible,
+        Action<JsonObject> mutate,
+        CancellationToken cancellationToken)
+    {
+        var written = false;
+        await this.db.RunTransactionAsync(async tx =>
+        {
+            var snap = await tx.GetSnapshotAsync(docRef, cancellationToken).ConfigureAwait(false);
+            written = snap.Exists && eligible(snap);
+            if (written)
+            {
+                var stored = snap.ToDictionary();
+                var body = JsonNode.Parse(FirestoreDocument.MapToJson(stored))!.AsObject();
+                mutate(body);
+                var now = DateTime.UtcNow;
+                var createdAt = FirestoreDocument.ReadTimestamps(stored).CreatedAt?.UtcDateTime ?? now;
+                tx.Set(docRef, FirestoreDocument.BuildMap(body.ToJsonString(), typeName, createdAt, now), SetOptions.Overwrite);
+            }
+        }, ContendedTransaction, cancellationToken).ConfigureAwait(false);
+        return written;
     }
 
     public Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -597,18 +635,13 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
             return written > 0;
         }
 
-        var snap = await docRef.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
-        if (!snap.Exists || !this.StoredPassesFilters(snap, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse(FirestoreDocument.MapToJson(snap.ToDictionary()))!.AsObject();
-        RemoveNestedProperty(node, jsonPath);
-        var createdAt = FirestoreDocument.ReadTimestamps(snap.ToDictionary()).CreatedAt?.UtcDateTime ?? DateTime.UtcNow;
-        var map = FirestoreDocument.BuildMap(node.ToJsonString(), typeName, createdAt, DateTime.UtcNow);
-
         this.Log($"Firestore REMOVE PROPERTY {this.ResolveCollectionName<T>()}/{resolvedId} Path={jsonPath}");
-        await docRef.SetAsync(map, SetOptions.Overwrite, cancellationToken).ConfigureAwait(false);
-        return true;
+        return await this.MutateStoredAsync(
+            docRef,
+            typeName,
+            snap => this.StoredPassesFilters(snap, typeInfo),
+            body => RemoveNestedProperty(body, jsonPath),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -732,19 +765,13 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
 
         this.Log($"Firestore CLEAR {this.ResolveCollectionName<T>()}");
         var snapshot = await ((Query)collection).GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
-        var toDelete = new List<DocumentReference>();
-        foreach (var doc in snapshot.Documents)
-        {
-            if (hasFilters)
-            {
-                var model = this.DeserializeSnapshot(doc, typeInfo);
-                if (model == null || !this.PassesGlobalFilters(model))
-                    continue;
-            }
-            toDelete.Add(doc.Reference);
-        }
+        var toDelete = snapshot.Documents
+            .Where(doc => !hasFilters || (this.DeserializeSnapshot(doc, typeInfo) is { } model && this.PassesGlobalFilters(model)))
+            .Select(doc => doc.Reference)
+            .ToList();
 
         var deleted = await this.DeleteDocumentsAsync(toDelete, typeName, typeInfo, cancellationToken).ConfigureAwait(false);
+        await this.DeleteBlobsAsync<T>(toDelete, cancellationToken).ConfigureAwait(false);
         await this.RunAfterBulkAsync(bulkCtx, deleted, cancellationToken).ConfigureAwait(false);
         return deleted;
     }
@@ -774,7 +801,11 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
     public async Task ClearAll(CancellationToken cancellationToken = default)
     {
         this.Log("Firestore CLEAR ALL");
-        var collections = this.db.ListRootCollectionsAsync();
+        // With a CollectionPrefix the store owns only its "{prefix}_" collections (documents, unique reservations and
+        // blobs alike); other stores sharing the database keep theirs.
+        var prefix = string.IsNullOrWhiteSpace(this.options.CollectionPrefix) ? null : this.options.CollectionPrefix + "_";
+        var collections = this.db.ListRootCollectionsAsync()
+            .Where(c => prefix == null || c.Id.StartsWith(prefix, StringComparison.Ordinal));
         await foreach (var collection in collections.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             var snapshot = await ((Query)collection).GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
@@ -866,7 +897,17 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
             if (model != null && predicate(model))
                 toDelete.Add(doc.Reference);
         }
-        return await this.DeleteDocumentsAsync(toDelete, this.ResolveTypeName<T>(), typeInfo, cancellationToken).ConfigureAwait(false);
+        var deleted = await this.DeleteDocumentsAsync(toDelete, this.ResolveTypeName<T>(), typeInfo, cancellationToken).ConfigureAwait(false);
+        await this.DeleteBlobsAsync<T>(toDelete, cancellationToken).ConfigureAwait(false);
+        return deleted;
+    }
+
+    async Task DeleteBlobsAsync<T>(IReadOnlyList<DocumentReference> refs, CancellationToken cancellationToken) where T : class
+    {
+        if (this.BlobMappings<T>().Count == 0)
+            return;
+        foreach (var reference in refs)
+            await this.DeleteBlobsAsync<T>(reference.Id, cancellationToken).ConfigureAwait(false);
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Value serialization uses reflection when type is unknown.")]
@@ -895,15 +936,21 @@ public partial class FirestoreDocumentStore : DocumentProviderBase, IDocumentSto
             }, cancellationToken).ConfigureAwait(false);
         }
 
+        // Each match is rewritten in its own transaction, re-checking the predicate against the body it reads — a
+        // document changed since the scan is updated from its current state, or skipped if it no longer matches.
+        var updated = 0;
         foreach (var doc in matched)
         {
-            var node = JsonNode.Parse(FirestoreDocument.MapToJson(doc.ToDictionary()))!.AsObject();
-            Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-            var createdAt = FirestoreDocument.ReadTimestamps(doc.ToDictionary()).CreatedAt?.UtcDateTime ?? DateTime.UtcNow;
-            var map = FirestoreDocument.BuildMap(node.ToJsonString(), typeName, createdAt, DateTime.UtcNow);
-            await doc.Reference.SetAsync(map, SetOptions.Overwrite, cancellationToken).ConfigureAwait(false);
+            var written = await this.MutateStoredAsync(
+                doc.Reference,
+                typeName,
+                snap => this.DeserializeSnapshot(snap, typeInfo) is { } model && predicate(model),
+                body => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(body, jsonPath, value, this.jsonOptions),
+                cancellationToken).ConfigureAwait(false);
+            if (written)
+                updated++;
         }
-        return matched.Count;
+        return updated;
     }
 
     // ── Private helpers ─────────────────────────────────────────────────

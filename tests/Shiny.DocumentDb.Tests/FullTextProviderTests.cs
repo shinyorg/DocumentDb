@@ -94,6 +94,21 @@ public abstract class FullTextProviderTestsBase
         Assert.All(results, r => Assert.Equal("tech", r.Document.Category));
     }
 
+    // maxResults caps the filtered matches, not the raw ones: higher-ranked documents the filter rejects must not use
+    // up the limit (SQL Server's FREETEXTTABLE top_n_by_rank used to cut before the filter ran).
+    [Fact]
+    public async Task FullTextSearch_MaxResults_AppliesAfterPreFilter()
+    {
+        await this.EnsureAvailableAsync();
+        var store = await SeedAsync(this.CreateStore($"fts_filtermax_{Guid.NewGuid():N}"));
+        for (var i = 0; i < 5; i++)
+            await store.Insert(new FtArticle { Id = $"noise{i}", Title = "Orleans orleans orleans", Body = "Orleans orleans orleans orleans", Category = "noise" });
+
+        var results = await store.FullTextSearch<FtArticle>("orleans", maxResults: 2, filter: a => a.Category == "tech");
+
+        Assert.Equal(["1", "3"], results.Select(r => r.Document.Id).Order().ToArray());
+    }
+
     [Fact]
     public async Task FullTextSearch_MaxResults_LimitsCount()
     {

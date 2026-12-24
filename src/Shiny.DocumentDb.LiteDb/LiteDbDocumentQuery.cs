@@ -20,16 +20,16 @@ public class LiteDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
 
     protected override DocumentQueryBase<T> Clone() => new LiteDbDocumentQuery<T>(this);
 
-    protected override Task<QueryExecution<T>> ExecuteAsync(QueryPlan<T> plan, CancellationToken ct)
-        => Task.FromResult(QueryExecution<T>.Candidates(
-            this.store.LoadDocuments(this.Context.TypeName, this.TypeInfo)));
+    protected override async Task<QueryExecution<T>> ExecuteAsync(QueryPlan<T> plan, CancellationToken ct)
+        => QueryExecution<T>.Candidates(
+            await this.store.LoadDocumentsAsync(this.Context.TypeName, this.TypeInfo).ConfigureAwait(false));
 
     protected override Task<int> DeleteMatchingAsync(QueryPlan<T> plan, CancellationToken ct)
-        => Task.FromResult(this.store.DeleteDocuments(this.Context.TypeName, plan.CompilePredicate(), this.TypeInfo));
+        => this.store.DeleteDocumentsAsync(this.Context.TypeName, plan.CompilePredicate(), this.TypeInfo);
 
     protected override Task<int> SetPropertyMatchingAsync(QueryPlan<T> plan, string jsonPath, object? value, CancellationToken ct)
-        => Task.FromResult(this.store.UpdateDocumentProperty(
-            this.Context.TypeName, plan.CompilePredicate(), jsonPath, value, this.TypeInfo));
+        => this.store.UpdateDocumentPropertyAsync(
+            this.Context.TypeName, plan.CompilePredicate(), jsonPath, value, this.TypeInfo);
 
     protected override IAsyncEnumerable<DocumentChange<T>> ObserveChanges(CancellationToken ct)
         => this.store.Broadcaster.Observe<T>(ct);

@@ -180,6 +180,22 @@ public sealed class AiChatSessionTests
     }
 
     [Fact]
+    public async Task AStreamedReply_EntersHistoryAsOneMessageNotOnePerChunk()
+    {
+        var client = new FakeChatClient("one two three four five", toolCalled: "list_types");
+        await using var session = Session(client);
+
+        await session.SendMessageAsync(Ask("first"), TestContext.Current.CancellationToken);
+        await session.SendMessageAsync(Ask("second"), TestContext.Current.CancellationToken);
+
+        // system, user "first", the assistant's whole reply, user "second" - not six assistant fragments.
+        Assert.Equal(4, client.LastRequest.Count);
+        var assistant = Assert.Single(client.LastRequest, m => m.Role == ChatRole.Assistant);
+        Assert.Equal("one two three four five", assistant.Text.Trim());
+        Assert.Contains(assistant.Contents, c => c is FunctionCallContent { Name: "list_types" });
+    }
+
+    [Fact]
     public async Task EarlierTurns_AreCarriedIntoTheNextRequest()
     {
         var client = new FakeChatClient("ok");

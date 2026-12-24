@@ -44,8 +44,9 @@ public partial class DynamoDbDocumentStore
     }
 
     // Writes a document whose unique-index entries may have changed. Without a change it is the plain conditional put;
-    // otherwise the put and the reservation changes commit together.
-    async Task PutDocumentAsync<T>(
+    // otherwise the put and the reservation changes commit together. With `expected` (an item as read) the put is
+    // conditioned on the stored item still holding that body and timestamp; false means it no longer does.
+    async Task<bool> PutDocumentAsync<T>(
         Dictionary<string, AttributeValue> item,
         string typeName,
         string partitionKey,
@@ -54,29 +55,65 @@ public partial class DynamoDbDocumentStore
         IReadOnlyList<UniqueIndexEntry> before,
         IReadOnlyList<UniqueIndexEntry> after,
         JsonTypeInfo<T>? typeInfo,
-        CancellationToken ct) where T : class
+        CancellationToken ct,
+        Dictionary<string, AttributeValue>? expected = null) where T : class
     {
         var (claim, release) = UniqueIndexKeys.Diff(before, after);
         if (claim.Count == 0 && release.Count == 0)
-        {
-            await this.PutWithVersionGuardAsync(item, typeName, id, expectedVersion, ct).ConfigureAwait(false);
-            return;
-        }
+            return await this.PutWithVersionGuardAsync(item, typeName, id, expectedVersion, ct, expected).ConfigureAwait(false);
 
         var put = new Put { TableName = this.TableName, Item = item };
-        if (expectedVersion != null)
+        var condition = WriteCondition(expectedVersion, expected);
+        if (condition is { } c)
         {
-            put.ConditionExpression = "#v = :expected";
-            put.ExpressionAttributeNames = new Dictionary<string, string> { ["#v"] = DynamoDbDocument.VersionAttr };
-            put.ExpressionAttributeValues = new Dictionary<string, AttributeValue>
-            {
-                [":expected"] = new AttributeValue { N = expectedVersion.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) }
-            };
+            put.ConditionExpression = c.Expression;
+            put.ExpressionAttributeNames = c.Names;
+            put.ExpressionAttributeValues = c.Values;
         }
 
         var write = new ReservedWrite(new TransactWriteItem { Put = put }, id, 0, claim, release.ToList(),
-            ex => expectedVersion != null ? new ConcurrencyException(typeName, id, expectedVersion.Value) : ex);
-        await this.TransactReservedAsync([write], typeName, partitionKey, typeInfo, ct).ConfigureAwait(false);
+            ex => expected != null ? new StaleReadException(ex)
+                : expectedVersion != null ? new ConcurrencyException(typeName, id, expectedVersion.Value)
+                : ex);
+        try
+        {
+            await this.TransactReservedAsync([write], typeName, partitionKey, typeInfo, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (StaleReadException)
+        {
+            return false;
+        }
+    }
+
+    // Thrown out of a transaction whose document put was guarded on a prior read that no longer holds.
+    sealed class StaleReadException(Exception inner) : Exception("The stored item changed since it was read.", inner);
+
+    // The condition a document put carries: the expected version (optimistic concurrency), or the body and timestamp
+    // of an item as read (read-modify-write) — both require the item to still exist.
+    static (string Expression, Dictionary<string, string> Names, Dictionary<string, AttributeValue> Values)? WriteCondition(
+        int? expectedVersion, Dictionary<string, AttributeValue>? expected)
+    {
+        if (expected != null)
+        {
+            return ("#d = :expectedData AND #u = :expectedUpdated",
+                new Dictionary<string, string> { ["#d"] = DynamoDbDocument.DataAttr, ["#u"] = DynamoDbDocument.UpdatedAtAttr },
+                new Dictionary<string, AttributeValue>
+                {
+                    [":expectedData"] = new AttributeValue { S = DynamoDbDocument.GetData(expected) },
+                    [":expectedUpdated"] = new AttributeValue { S = expected[DynamoDbDocument.UpdatedAtAttr].S }
+                });
+        }
+        if (expectedVersion != null)
+        {
+            return ("#v = :expected",
+                new Dictionary<string, string> { ["#v"] = DynamoDbDocument.VersionAttr },
+                new Dictionary<string, AttributeValue>
+                {
+                    [":expected"] = new AttributeValue { N = expectedVersion.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) }
+                });
+        }
+        return null;
     }
 
     // Inserts a batch with its reservations. A duplicate inside the batch is rejected before anything is written; the

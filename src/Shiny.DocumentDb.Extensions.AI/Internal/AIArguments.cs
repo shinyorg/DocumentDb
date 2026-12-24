@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 
@@ -23,6 +24,9 @@ static class AIArguments
         // Last resort: ToString(). Avoids reflection-based JsonSerializer.Deserialize<TValue>.
         if (typeof(TValue) == typeof(string))
             return (TValue)(object)(raw.ToString() ?? string.Empty);
+        // A model (or a client) that hands over a number as a string ("50"), or as a different numeric type.
+        if (raw is IConvertible)
+            return FromText<TValue>(Convert.ToString(raw, CultureInfo.InvariantCulture), fallback);
         return fallback;
     }
 
@@ -41,6 +45,14 @@ static class AIArguments
             return (TValue)(object)element;
         if (typeof(TValue) == typeof(string))
             return element.ValueKind == JsonValueKind.String ? (TValue?)(object?)element.GetString() : (TValue?)(object?)element.ToString();
+
+        // Models routinely quote numbers and booleans ("limit": "50"). That is the caller's intent, not an
+        // error — parse the text rather than throw out of TryGetInt32 (which only accepts a JSON number).
+        if (element.ValueKind == JsonValueKind.String)
+            return FromText<TValue>(element.GetString(), fallback);
+        if (element.ValueKind != JsonValueKind.Number && typeof(TValue) != typeof(bool))
+            return fallback;
+
         if (typeof(TValue) == typeof(int))
             return element.TryGetInt32(out var i) ? (TValue)(object)i : fallback;
         if (typeof(TValue) == typeof(long))
@@ -50,6 +62,24 @@ static class AIArguments
                 ? (TValue)(object)element.GetBoolean() : fallback;
         if (typeof(TValue) == typeof(double))
             return element.TryGetDouble(out var d) ? (TValue)(object)d : fallback;
+        return fallback;
+    }
+
+    /// <summary>Parses a textual primitive (invariant culture) into <typeparamref name="TValue"/>.</summary>
+    static TValue? FromText<TValue>(string? text, TValue? fallback)
+    {
+        var value = text?.Trim();
+        if (string.IsNullOrEmpty(value))
+            return fallback;
+
+        if (typeof(TValue) == typeof(int))
+            return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i) ? (TValue)(object)i : fallback;
+        if (typeof(TValue) == typeof(long))
+            return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l) ? (TValue)(object)l : fallback;
+        if (typeof(TValue) == typeof(double))
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? (TValue)(object)d : fallback;
+        if (typeof(TValue) == typeof(bool))
+            return bool.TryParse(value, out var b) ? (TValue)(object)b : fallback;
         return fallback;
     }
 }

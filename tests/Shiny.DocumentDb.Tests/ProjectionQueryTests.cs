@@ -338,4 +338,68 @@ public abstract class ProjectionQueryTestsBase : IDisposable
                     ctx.OrderDetail)
                 .ToList());
     }
+
+    // ── Sub-query predicates lower like a Where clause ──────────────
+
+    [Fact]
+    public async Task Query_Projection_InnerNotEqual_CountsNullElements()
+    {
+        Assert.SkipUnless(this.SupportsArrayUnnest, "Provider has no JSON_TABLE for array unnesting.");
+        await this.store.Insert(new Order { Id = "n1", CustomerName = "Nora", Tags = ["priority", null!, "retail"] }, ctx.Order);
+
+        // C#: null != "priority" is true, so the null element counts — exactly as a Where's != does.
+        var results = await this.store.Query(ctx.Order)
+            .Select(o => new OrderDetail { Customer = o.CustomerName, LineCount = o.Tags.Count(t => t != "priority") }, ctx.OrderDetail)
+            .ToList();
+
+        Assert.Equal(2, Assert.Single(results).LineCount);
+    }
+
+    [Fact]
+    public async Task Query_Projection_CharContains_IsLikeEscaped()
+    {
+        Assert.SkipUnless(this.SupportsArrayUnnest, "Provider has no JSON_TABLE for array unnesting.");
+        await this.SeedOrdersAsync();
+        await this.store.Insert(new Order { Id = "p1", CustomerName = "Pat", Tags = ["10%", "plain"] }, ctx.Order);
+
+        var results = await this.store.Query(ctx.Order)
+            .Select(o => new OrderDetail { Customer = o.CustomerName, LineCount = o.Tags.Count(t => t.Contains('%')) }, ctx.OrderDetail)
+            .ToList();
+
+        Assert.Equal(1, results.Single(r => r.Customer == "Pat").LineCount);
+        Assert.All(results.Where(r => r.Customer != "Pat"), r => Assert.Equal(0, r.LineCount));
+
+        var where = await this.store.Query(ctx.Order).Where(o => o.CustomerName.Contains('%')).ToList();
+        Assert.Empty(where);
+    }
+
+    // ── Ordering and paging a projection ────────────────────────────
+
+    [Fact]
+    public async Task Select_OrderBy_SortsNumbersNumerically()
+    {
+        await this.store.Insert(new User { Id = "a", Name = "Nine", Age = 9 }, ctx.User);
+        await this.store.Insert(new User { Id = "b", Name = "Hundred", Age = 100 }, ctx.User);
+        await this.store.Insert(new User { Id = "c", Name = "TwentyFive", Age = 25 }, ctx.User);
+
+        var results = await this.store.Query(ctx.User)
+            .OrderBy(u => u.Age)
+            .Select(u => new UserSummary { Name = u.Name }, ctx.UserSummary)
+            .ToList();
+
+        Assert.Equal(["Nine", "TwentyFive", "Hundred"], results.Select(r => r.Name));
+    }
+
+    [Fact]
+    public async Task Select_Paginate_WithoutOrderBy()
+    {
+        await this.SeedUsersAsync();
+
+        var results = await this.store.Query(ctx.User)
+            .Paginate(1, 2)
+            .Select(u => new UserSummary { Name = u.Name }, ctx.UserSummary)
+            .ToList();
+
+        Assert.Equal(2, results.Count);
+    }
 }

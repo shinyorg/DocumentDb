@@ -36,9 +36,9 @@ public class RavenDbDatabaseFixture : IDocumentStoreFixture, IAsyncLifetime
         {
             this.bootstrap.Maintenance.Server.Send(new CreateDatabaseOperation(new DatabaseRecord(database)));
         }
-        catch (ConcurrencyException)
+        catch (global::Raven.Client.Exceptions.ConcurrencyException)
         {
-            // Database already exists — fine.
+            // Database already exists — fine. (Qualified: a bare ConcurrencyException resolves to Shiny.DocumentDb's own.)
         }
     }
 

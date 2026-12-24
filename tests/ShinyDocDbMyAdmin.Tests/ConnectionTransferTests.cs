@@ -41,7 +41,7 @@ public sealed class ConnectionTransferTests : IDisposable
         var demo = new DemoMode(configuration, NullLogger<DemoMode>.Instance);
         var store = new ProfileStore(paths, protector, provided, providedAi, demo);
 
-        return (store, new ConnectionTransferService(store, demo, NullLogger<ConnectionTransferService>.Instance));
+        return (store, new ConnectionTransferService(store, new ConnectionManager(store, NullLogger<ConnectionManager>.Instance), demo, NullLogger<ConnectionTransferService>.Instance));
     }
 
     public void Dispose()
@@ -60,6 +60,85 @@ public sealed class ConnectionTransferTests : IDisposable
         var profile = new ConnectionProfile { Name = name, Provider = ProviderKind.PostgreSql };
         await this.profiles.Save(profile, connectionString, null, this.Ct);
         return profile;
+    }
+
+    // ── Replacing without secrets / key rings / probing ────────────────
+
+    [Fact]
+    public async Task ReplacingFromABundleWithoutSecrets_KeepsTheExistingCredentials()
+    {
+        var profile = new ConnectionProfile { Name = "Vault", Provider = ProviderKind.SqlCipher };
+        await this.profiles.Save(profile, "Data Source=vault.db", "cipher-pass", this.Ct);
+        await this.profiles.SaveAiSettings(
+            new AiConnectionSettings { ProfileId = profile.Id, Model = "m1" }, "sk-existing", this.Ct);
+
+        var exported = ConnectionTransferService.Serialize(await this.transfers.Export(null, this.Ct));
+        var preview = await this.transfers.Preview(exported, null, this.Ct);
+
+        var outcome = await this.transfers.Import(
+            preview.Bundle,
+            preview.Candidates.ToDictionary(c => c.Connection.Id, _ => ImportAction.Replace),
+            null,
+            this.Ct);
+
+        Assert.Equal(1, outcome.Replaced);
+        var landed = Assert.Single(await this.profiles.List(this.Ct));
+        Assert.Equal("Data Source=vault.db", this.profiles.RevealConnectionString(landed));
+        Assert.Equal("cipher-pass", this.profiles.RevealPassword(landed));
+
+        var ai = await this.profiles.GetAiSettings(landed.Id, this.Ct);
+        Assert.Equal("sk-existing", this.profiles.RevealApiKey(ai!));
+    }
+
+    [Fact]
+    public async Task Replacing_KeepsTheKeyRingWrappedOnceNotTwice()
+    {
+        var profile = new ConnectionProfile
+        {
+            Name = "Keys",
+            Provider = ProviderKind.PostgreSql,
+            EncryptionKeys = [new EncryptionKeyEntry { KeyId = "k1", Key = "AAAAkeymaterial" }]
+        };
+        await this.profiles.Save(profile, "Host=db", null, this.Ct);
+
+        var exported = ConnectionTransferService.Serialize(await this.transfers.Export("pp", this.Ct));
+        var preview = await this.transfers.Preview(exported, "pp", this.Ct);
+        await this.transfers.Import(
+            preview.Bundle,
+            preview.Candidates.ToDictionary(c => c.Connection.Id, _ => ImportAction.Replace),
+            "pp",
+            this.Ct);
+
+        var landed = Assert.Single(await this.profiles.List(this.Ct));
+        var key = Assert.Single(this.profiles.RevealEncryptionKeys(landed));
+        Assert.Equal("k1", key.KeyId);
+        Assert.Equal("AAAAkeymaterial", key.Key);
+    }
+
+    [Fact]
+    public async Task APassphraseProbe_SkipsBlankSecrets()
+    {
+        // The first connection's string is blank, so Protect wrote "" for it. The probe must look past it
+        // to the second connection's real ciphertext instead of reporting the passphrase as wrong.
+        await this.Seed(name: "Blank", connectionString: "");
+        await this.Seed(name: "Real", connectionString: "Host=db");
+
+        var bundle = await this.transfers.Export("pp", this.Ct);
+        Assert.Equal("", bundle.Connections.First(c => c.Name == "Blank").ConnectionString);
+        bundle.Connections.Sort((a, b) => a.Name == "Blank" ? -1 : b.Name == "Blank" ? 1 : 0);
+
+        var (_, otherTransfers) = this.BuildSeparateInstance();
+        var preview = await otherTransfers.Preview(ConnectionTransferService.Serialize(bundle), "pp", this.Ct);
+        Assert.Null(preview.Problem);
+
+        var outcome = await otherTransfers.Import(
+            preview.Bundle,
+            preview.Candidates.ToDictionary(c => c.Connection.Id, _ => ImportAction.Add),
+            "pp",
+            this.Ct);
+
+        Assert.Empty(outcome.Errors);
+        Assert.Equal(2, outcome.Added);
     }
 
     // ── Export ──────────────────────────────────────────────────────────
@@ -133,7 +212,7 @@ public sealed class ConnectionTransferTests : IDisposable
         var providedAi = new ProvidedAiSettings(configuration, NullLogger<ProvidedAiSettings>.Instance);
         var demo = new DemoMode(configuration, NullLogger<DemoMode>.Instance);
         var store = new ProfileStore(paths, protector, provided, providedAi, demo);
-        var service = new ConnectionTransferService(store, demo, NullLogger<ConnectionTransferService>.Instance);
+        var service = new ConnectionTransferService(store, new ConnectionManager(store, NullLogger<ConnectionManager>.Instance), demo, NullLogger<ConnectionTransferService>.Instance);
 
         var bundle = await service.Export(null, this.Ct);
 
@@ -374,6 +453,6 @@ public sealed class ConnectionTransferTests : IDisposable
         var demo = new DemoMode(configuration, NullLogger<DemoMode>.Instance);
         var store = new ProfileStore(paths, protector, provided, providedAi, demo);
 
-        return (store, new ConnectionTransferService(store, demo, NullLogger<ConnectionTransferService>.Instance));
+        return (store, new ConnectionTransferService(store, new ConnectionManager(store, NullLogger<ConnectionManager>.Instance), demo, NullLogger<ConnectionTransferService>.Instance));
     }
 }

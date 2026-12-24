@@ -114,23 +114,38 @@ public sealed class LuceneQueryParser
         if (term.Length == 0)
             throw this.Error($"unexpected character '{this.Current}'");
 
-        // Trailing wildcard → prefix term.
+        // Split the term exactly like document text is tokenized, so punctuated input ("e-mail", "U.S.",
+        // "don't") matches the words the document was broken into. A term made only of separators keeps its
+        // raw text (it matches nothing, as before).
+        var words = FtTokenizer.Tokenize(term);
+        if (words.Count == 0)
+            words = [term];
+
+        // Trailing wildcard → prefix term (on the last word; earlier words must be present as whole words).
         if (!this.Eof && this.Current == '*')
         {
             this.pos++;
-            return new FtPrefix(term);
+            return words.Count == 1
+                ? new FtPrefix(words[0])
+                : AllOf(words.Take(words.Count - 1).Select(w => (FtNode)new FtTerm(w)).Append(new FtPrefix(words[^1])));
         }
 
-        // Fuzzy: term~ or term~N.
+        // Fuzzy: term~ or term~N (applied to each word).
         if (!this.Eof && this.Current == '~')
         {
             this.pos++;
             var edits = this.TryReadNumber(out var n) ? Math.Clamp((int)n, 0, 2) : 2;
-            return new FtFuzzy(term, edits);
+            return words.Count == 1
+                ? new FtFuzzy(words[0], edits)
+                : AllOf(words.Select(w => (FtNode)new FtFuzzy(w, edits)));
         }
 
-        return new FtTerm(term);
+        // A punctuated term is a phrase of its words (Lucene's analyzer behaves the same way).
+        return words.Count == 1 ? new FtTerm(words[0]) : new FtPhrase(words);
     }
+
+    static FtNode AllOf(IEnumerable<FtNode> nodes)
+        => new FtBool(nodes.Select(n => new FtClause(FtOccur.Must, n)).ToList());
 
     FtNode ParsePhrase()
     {
@@ -144,8 +159,8 @@ public sealed class LuceneQueryParser
 
         var body = this.text.Substring(start, this.pos - start);
         this.pos++; // closing quote
-        foreach (var token in body.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-            terms.Add(token.ToLowerInvariant());
+        // Tokenized like document text, so punctuation inside a phrase ("hello, world") is a separator.
+        terms.AddRange(FtTokenizer.Tokenize(body));
 
         if (terms.Count == 0)
             throw this.Error("empty phrase");

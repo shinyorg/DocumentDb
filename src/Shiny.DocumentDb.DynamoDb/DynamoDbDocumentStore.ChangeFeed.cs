@@ -82,36 +82,28 @@ public partial class DynamoDbDocumentStore
         Func<DocumentChange<T>, CancellationToken, Task> onChange,
         CancellationToken token) where T : class
     {
-        // shardId -> current iterator (null once the shard is exhausted).
+        // shardId -> current iterator (null once the shard is exhausted), and the last sequence number dispatched
+        // from it — the resume point when an iterator expires.
         var iterators = new Dictionary<string, string?>();
+        var lastSequence = new Dictionary<string, string>();
+        var startTypes = new Dictionary<string, ShardIteratorType>();
         var idleDelay = TimeSpan.FromMilliseconds(750);
 
         try
         {
             // The initial shards start at LATEST — SubscribeChanges is a live feed, not a history replay.
-            await this.RefreshShardsAsync(streams, streamArn, iterators, initial: true, token).ConfigureAwait(false);
+            await this.RefreshShardsAsync(streams, streamArn, iterators, startTypes, initial: true, token).ConfigureAwait(false);
 
             while (!token.IsCancellationRequested)
             {
-                foreach (var shardId in iterators.Keys.ToList())
+                foreach (var shardId in iterators.Where(kv => kv.Value != null).Select(kv => kv.Key).ToList())
                 {
-                    var iterator = iterators[shardId];
-                    if (iterator == null)
-                        continue;
-
-                    GetRecordsResponse records;
-                    try
-                    {
-                        records = await streams.GetRecordsAsync(new GetRecordsRequest { ShardIterator = iterator }, token).ConfigureAwait(false);
-                    }
-                    catch (ExpiredIteratorException)
-                    {
-                        iterators[shardId] = null;
-                        continue;
-                    }
-
+                    var records = await this.GetRecordsAsync(streams, streamArn, shardId, iterators, lastSequence, startTypes, token).ConfigureAwait(false);
                     foreach (var record in records.Records)
+                    {
                         await this.DispatchAsync(record, partitionKey, typeInfo, onChange, token).ConfigureAwait(false);
+                        lastSequence[shardId] = record.Dynamodb.SequenceNumber;
+                    }
 
                     // NextShardIterator is null once a closed (split/rolled) shard is fully drained.
                     iterators[shardId] = records.NextShardIterator;
@@ -119,44 +111,93 @@ public partial class DynamoDbDocumentStore
 
                 // Pick up shard splits/rolls (children start at TRIM_HORIZON, and only once their parent has
                 // drained), then idle before the next poll.
-                await this.RefreshShardsAsync(streams, streamArn, iterators, initial: false, token).ConfigureAwait(false);
+                await this.RefreshShardsAsync(streams, streamArn, iterators, startTypes, initial: false, token).ConfigureAwait(false);
                 await Task.Delay(idleDelay, token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }
     }
 
-    async Task RefreshShardsAsync(IAmazonDynamoDBStreams streams, string streamArn, Dictionary<string, string?> iterators, bool initial, CancellationToken token)
+    // Reads the next page of a shard. A shard iterator expires (15 minutes unused); rather than abandoning the shard,
+    // a fresh iterator is taken just after the last record dispatched from it (or from where the shard was first
+    // opened when nothing has been dispatched yet), so no record is repeated.
+    async Task<GetRecordsResponse> GetRecordsAsync(
+        IAmazonDynamoDBStreams streams,
+        string streamArn,
+        string shardId,
+        Dictionary<string, string?> iterators,
+        Dictionary<string, string> lastSequence,
+        Dictionary<string, ShardIteratorType> startTypes,
+        CancellationToken token)
     {
-        var desc = await streams.DescribeStreamAsync(new DescribeStreamRequest { StreamArn = streamArn }, token).ConfigureAwait(false);
-        foreach (var shard in desc.StreamDescription.Shards)
+        try
         {
-            if (iterators.ContainsKey(shard.ShardId))
-                continue;
+            return await streams.GetRecordsAsync(new GetRecordsRequest { ShardIterator = iterators[shardId] }, token).ConfigureAwait(false);
+        }
+        catch (ExpiredIteratorException)
+        {
+            var request = new GetShardIteratorRequest { StreamArn = streamArn, ShardId = shardId };
+            if (lastSequence.TryGetValue(shardId, out var sequence))
+            {
+                request.ShardIteratorType = ShardIteratorType.AFTER_SEQUENCE_NUMBER;
+                request.SequenceNumber = sequence;
+            }
+            else
+            {
+                request.ShardIteratorType = startTypes.TryGetValue(shardId, out var start) ? start : ShardIteratorType.TRIM_HORIZON;
+            }
+            this.Log($"DynamoDB stream iterator expired for shard {shardId}; resuming");
+            var fresh = await streams.GetShardIteratorAsync(request, token).ConfigureAwait(false);
+            return await streams.GetRecordsAsync(new GetRecordsRequest { ShardIterator = fresh.ShardIterator }, token).ConfigureAwait(false);
+        }
+    }
 
+    // Every shard of the stream: DescribeStream returns at most 100 shards a call, paged by LastEvaluatedShardId.
+    static async Task<List<Shard>> DescribeShardsAsync(IAmazonDynamoDBStreams streams, string streamArn, CancellationToken token)
+    {
+        var shards = new List<Shard>();
+        string? lastShardId = null;
+        do
+        {
+            var desc = await streams.DescribeStreamAsync(new DescribeStreamRequest
+            {
+                StreamArn = streamArn,
+                ExclusiveStartShardId = lastShardId
+            }, token).ConfigureAwait(false);
+            shards.AddRange(desc.StreamDescription.Shards);
+            lastShardId = desc.StreamDescription.LastEvaluatedShardId;
+        }
+        while (!string.IsNullOrEmpty(lastShardId));
+        return shards;
+    }
+
+    async Task RefreshShardsAsync(IAmazonDynamoDBStreams streams, string streamArn, Dictionary<string, string?> iterators, Dictionary<string, ShardIteratorType> startTypes, bool initial, CancellationToken token)
+    {
+        var shards = await DescribeShardsAsync(streams, streamArn, token).ConfigureAwait(false);
+        foreach (var shard in shards.Where(sh => !iterators.ContainsKey(sh.ShardId)))
+        {
             // A shard that appears after the initial subscribe is a split/roll child. Two rules keep it correct:
             //  1. Read it from TRIM_HORIZON (not LATEST) so records written to it before we discovered it aren't
             //     skipped — LATEST would drop everything between the split and this refresh.
             //  2. Don't begin it until its parent shard has drained (its iterator went null / is no longer
-            //     tracked), so per-key ordering is preserved across the split.
-            if (!initial)
+            //     tracked), so per-key ordering is preserved across the split; it is revisited on a later refresh.
+            var parentId = shard.ParentShardId;
+            var parentStillDraining = !initial
+                && parentId != null
+                && iterators.TryGetValue(parentId, out var parentIterator)
+                && parentIterator != null;
+            if (!parentStillDraining)
             {
-                var parentId = shard.ParentShardId;
-                var parentStillDraining = parentId != null
-                    && iterators.TryGetValue(parentId, out var parentIterator)
-                    && parentIterator != null;
-                if (parentStillDraining)
-                    continue; // revisit on a later refresh once the parent finishes
+                var iteratorType = initial ? ShardIteratorType.LATEST : ShardIteratorType.TRIM_HORIZON;
+                var it = await streams.GetShardIteratorAsync(new GetShardIteratorRequest
+                {
+                    StreamArn = streamArn,
+                    ShardId = shard.ShardId,
+                    ShardIteratorType = iteratorType
+                }, token).ConfigureAwait(false);
+                iterators[shard.ShardId] = it.ShardIterator;
+                startTypes[shard.ShardId] = iteratorType;
             }
-
-            var iteratorType = initial ? ShardIteratorType.LATEST : ShardIteratorType.TRIM_HORIZON;
-            var it = await streams.GetShardIteratorAsync(new GetShardIteratorRequest
-            {
-                StreamArn = streamArn,
-                ShardId = shard.ShardId,
-                ShardIteratorType = iteratorType
-            }, token).ConfigureAwait(false);
-            iterators[shard.ShardId] = it.ShardIterator;
         }
     }
 

@@ -23,6 +23,12 @@ namespace Shiny.DocumentDb.Redis;
 /// after a candidate load (index pushdown shrinks the candidate set). Requires the RedisJSON and RediSearch
 /// modules — plain Redis is not supported.
 /// </summary>
+/// <remarks>
+/// RedisJSON keeps a JSON number as a 64-bit integer or a 64-bit float, so a stored <see cref="decimal"/> with more
+/// than ~15 significant digits, or a <see cref="ulong"/> above <see cref="long.MaxValue"/>, comes back rounded.
+/// Store such values as strings (e.g. <c>[JsonNumberHandling(JsonNumberHandling.WriteAsString)]</c>) when exact
+/// round-tripping matters.
+/// </remarks>
 public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IUnitOfWorkEngine, IDisposable
 {
     /// <inheritdoc />
@@ -129,7 +135,7 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
 
     // ── Key builders (namespace-aware) ──────────────────────────────────
     string DocKey(string typeName, string id) => $"{this.keyPrefix}doc:{typeName}:{id}";
-    string DocScanPattern(string typeName) => $"{this.keyPrefix}doc:{typeName}:*";
+    string DocScanPattern(string typeName) => $"{EscapeGlob(this.keyPrefix)}doc:{EscapeGlob(typeName)}:*";
     string DocIndexPrefix(string typeName) => $"{this.keyPrefix}doc:{typeName}:";
     string SeqKey(string typeName) => $"{this.keyPrefix}seq:{typeName}";
     string IndexName(string typeName) => $"{this.keyPrefix}idx:{typeName}";
@@ -238,7 +244,9 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
                     schema.AddHnswVectorField(name, Schema.VectorField.VectorType.FLOAT32, vm.Dimensions, MapMetric(vm.Metric));
                     break;
                 default:
-                    schema.AddTagField(name, sortable: true);
+                    // Case-sensitive, and split on a control character rather than the default ',' — a TAG field
+                    // holds one whole string value here, and an equality pushdown must find it verbatim.
+                    schema.AddTagField(name, sortable: true, separator: TagSeparator, caseSensitive: true);
                     break;
             }
         }
@@ -254,10 +262,81 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
         }
         catch (RedisServerException ex) when (ex.Message.Contains("already exists", StringComparison.OrdinalIgnoreCase))
         {
-            // Idempotent — the index survives across store instances sharing the same Redis.
+            // Idempotent — the index survives across store instances sharing the same Redis. One created from a
+            // different field set, or by an older version (case-folded, ','-separated TAG fields), would give wrong
+            // pushdown answers, so it is dropped (documents kept) and rebuilt from the current mappings.
+            if (!await this.IsIndexCurrentAsync(indexName, fields).ConfigureAwait(false))
+            {
+                this.Log($"Redis FT.DROPINDEX {indexName} (definition changed) + FT.CREATE");
+                await this.ft.DropIndexAsync(indexName).ConfigureAwait(false);
+                await this.ft.CreateAsync(indexName, createParams, schema).ConfigureAwait(false);
+                await this.WaitForIndexingAsync(indexName, ct).ConfigureAwait(false);
+            }
         }
         this.indexEnsured.TryAdd(typeof(T), 0);
         return true;
+    }
+
+    /// <summary>The TAG separator: a control character no ordinary string value contains, so a value is indexed
+    /// as one tag instead of being split (the RediSearch default splits on ',').</summary>
+    internal const string TagSeparator = "\u001f";
+
+    // Compares an existing index's attributes (FT.INFO) with the fields the current mappings declare: the same
+    // attribute names, and every TAG attribute case-sensitive with this provider's separator.
+    async Task<bool> IsIndexCurrentAsync(string indexName, IReadOnlyList<RedisIndexField> fields)
+    {
+        var info = (RedisResult[])(await this.db.ExecuteAsync("FT.INFO", indexName).ConfigureAwait(false))!;
+        var attributes = new List<string[]>();
+        for (var i = 0; i + 1 < info.Length; i += 2)
+        {
+            if (info[i].ToString() == "attributes")
+                attributes.AddRange(((RedisResult[])info[i + 1]!).Select(a => ((RedisResult[])a!).Select(t => t.ToString()).ToArray()));
+        }
+
+        var byName = attributes
+            .Select(tokens => (Name: TokenAfter(tokens, "attribute"), Tokens: tokens))
+            .Where(a => a.Name != null)
+            .GroupBy(a => a.Name!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First().Tokens, StringComparer.Ordinal);
+        if (byName.Count != fields.Count)
+            return false;
+
+        foreach (var field in fields)
+        {
+            if (!byName.TryGetValue(field.Alias, out var tokens))
+                return false;
+            var isTag = string.Equals(TokenAfter(tokens, "type"), "TAG", StringComparison.OrdinalIgnoreCase);
+            if (isTag != (field.Kind == RedisFieldKind.Tag))
+                return false;
+            if (isTag && (!tokens.Contains("CASESENSITIVE", StringComparer.OrdinalIgnoreCase) || TokenAfter(tokens, "SEPARATOR") != TagSeparator))
+                return false;
+        }
+        return true;
+    }
+
+    static string? TokenAfter(string[] tokens, string name)
+    {
+        var i = Array.FindIndex(tokens, t => string.Equals(t, name, StringComparison.OrdinalIgnoreCase));
+        return i >= 0 && i + 1 < tokens.Length ? tokens[i + 1] : null;
+    }
+
+    // A rebuilt index back-fills in the background; queries against it before that finishes would see a partial
+    // candidate set, so wait for the initial scan to complete.
+    async Task WaitForIndexingAsync(string indexName, CancellationToken ct)
+    {
+        while (true)
+        {
+            var info = (RedisResult[])(await this.db.ExecuteAsync("FT.INFO", indexName).ConfigureAwait(false))!;
+            var indexing = "0";
+            for (var i = 0; i + 1 < info.Length; i += 2)
+            {
+                if (info[i].ToString() == "indexing")
+                    indexing = info[i + 1].ToString();
+            }
+            if (indexing == "0")
+                return;
+            await Task.Delay(50, ct).ConfigureAwait(false);
+        }
     }
 
     static Schema.VectorField.VectorDistanceMetric MapMetric(VectorDistance metric) => metric switch
@@ -282,11 +361,17 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
     }
 
     async Task<JsonObject?> GetEnvelopeAsync(string key)
+        => (await this.GetRawEnvelopeAsync(key).ConfigureAwait(false)).Envelope;
+
+    // The envelope together with the exact JSON the server returned for it — the raw form is what the Match write
+    // guard compares against, so a read-modify-write only lands if nothing changed the key in between.
+    async Task<(string? Raw, JsonObject? Envelope)> GetRawEnvelopeAsync(string key)
     {
         var result = await this.db.ExecuteAsync("JSON.GET", key).ConfigureAwait(false);
         if (result.IsNull)
-            return null;
-        return RedisDocument.ParseEnvelope((string?)result);
+            return (null, null);
+        var raw = (string?)result;
+        return (raw, RedisDocument.ParseEnvelope(raw));
     }
 
     async Task<bool> DeleteKeyAsync(string key)
@@ -501,7 +586,14 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
         if (writes.Count == 0)
             return 0;
 
-        // Guard duplicates before committing so the batch is all-or-nothing.
+        // Guard duplicates before committing so a plain conflict fails before the first write: an id repeated inside
+        // the batch, then an id already stored.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var w in writes)
+        {
+            if (!seen.Add(w.Id))
+                throw new InvalidOperationException($"A document of type '{typeName}' with Id '{w.Id}' already exists.");
+        }
         foreach (var w in writes)
         {
             if (await this.db.KeyExistsAsync(w.Key).ConfigureAwait(false))
@@ -510,12 +602,26 @@ public partial class RedisDocumentStore : DocumentProviderBase, IDocumentStore, 
 
         await this.EnsureClaimableAsync(typeName, writes.Select(w => (w.Id, w.Entries)).ToList()).ConfigureAwait(false);
 
+        // Every write is still NX-guarded: an insert racing this batch for the same id fails the batch instead of
+        // being overwritten, and the documents this batch already wrote are taken back out.
         this.Log($"Redis BATCH JSON.SET {writes.Count} into {typeName}");
-        foreach (var w in writes)
+        var written = new List<string>(writes.Count);
+        try
         {
-            await this.PersistAsync(w.Key, w.Envelope, typeName, w.Id, RedisWriteGuard.None, null, [], w.Entries, cancellationToken).ConfigureAwait(false);
-            this.StampWritten(w.Doc, typeInfo, now, inserted: true);
+            foreach (var w in writes)
+            {
+                await this.PersistAsync(w.Key, w.Envelope, typeName, w.Id, RedisWriteGuard.MustNotExist, null, [], w.Entries, cancellationToken).ConfigureAwait(false);
+                written.Add(w.Id);
+            }
         }
+        catch
+        {
+            foreach (var id in written)
+                await this.DeleteDocumentAsync(typeName, id).ConfigureAwait(false);
+            throw;
+        }
+        foreach (var w in writes)
+            this.StampWritten(w.Doc, typeInfo, now, inserted: true);
 
         for (var i = 0; i < srcList.Count; i++)
         {
@@ -693,23 +799,13 @@ return 1";
         await this.EnsureIndexAsync<T>(cancellationToken).ConfigureAwait(false);
 
         var key = this.DocKey(typeName, resolvedId);
-        var existing = await this.GetEnvelopeAsync(key).ConfigureAwait(false);
-        if (existing == null || !this.StoredPassesFilters<T>(existing, typeInfo))
-            return false;
-
-        var originalJson = RedisDocument.GetDataJson(existing) ?? "{}";
-        var node = JsonNode.Parse(originalJson)!.AsObject();
-        Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-        var updatedJson = node.ToJsonString();
-        var envelope = RedisDocument.BuildEnvelope(resolvedId, typeName, updatedJson, DateTime.UtcNow,
-            existing[RedisDocument.Version] != null ? RedisDocument.GetVersion(existing) : null, RedisDocument.GetCreatedAt(existing));
-
         this.Log($"Redis SET PROPERTY {key} Path={jsonPath}");
-        await this.PersistAsync(key, envelope, typeName, resolvedId, RedisWriteGuard.None, null,
-            this.UniqueEntries(typeName, originalJson, () => this.Materialize(originalJson, typeInfo)!),
-            this.UniqueEntries(typeName, updatedJson, () => this.Materialize(updatedJson, typeInfo)!),
-            cancellationToken).ConfigureAwait(false);
-        return true;
+        var updated = await this.MutateStoredAsync(key, typeName, resolvedId, this.PassesGlobalFilters,
+            node => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions),
+            typeInfo, cancellationToken).ConfigureAwait(false);
+        if (updated)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return updated;
     }
 
     public Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -724,23 +820,50 @@ return 1";
         await this.EnsureIndexAsync<T>(cancellationToken).ConfigureAwait(false);
 
         var key = this.DocKey(typeName, resolvedId);
-        var existing = await this.GetEnvelopeAsync(key).ConfigureAwait(false);
-        if (existing == null || !this.StoredPassesFilters<T>(existing, typeInfo))
-            return false;
-
-        var originalJson = RedisDocument.GetDataJson(existing) ?? "{}";
-        var node = JsonNode.Parse(originalJson)!.AsObject();
-        RemoveNestedProperty(node, jsonPath);
-        var updatedJson = node.ToJsonString();
-        var envelope = RedisDocument.BuildEnvelope(resolvedId, typeName, updatedJson, DateTime.UtcNow,
-            existing[RedisDocument.Version] != null ? RedisDocument.GetVersion(existing) : null, RedisDocument.GetCreatedAt(existing));
-
         this.Log($"Redis REMOVE PROPERTY {key} Path={jsonPath}");
-        await this.PersistAsync(key, envelope, typeName, resolvedId, RedisWriteGuard.None, null,
-            this.UniqueEntries(typeName, originalJson, () => this.Materialize(originalJson, typeInfo)!),
-            this.UniqueEntries(typeName, updatedJson, () => this.Materialize(updatedJson, typeInfo)!),
-            cancellationToken).ConfigureAwait(false);
-        return true;
+        var updated = await this.MutateStoredAsync(key, typeName, resolvedId, this.PassesGlobalFilters,
+            node => RemoveNestedProperty(node, jsonPath),
+            typeInfo, cancellationToken).ConfigureAwait(false);
+        if (updated)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return updated;
+    }
+
+    const int MaxMutateAttempts = 16;
+
+    /// <summary>
+    /// Read-modify-write of one stored body. The write is guarded on the exact envelope that was read, so a
+    /// concurrent write between the read and the write is never overwritten: the mutation is re-applied to the
+    /// fresh envelope instead. Returns false when the document is absent or <paramref name="eligible"/> rejects it.
+    /// </summary>
+    async Task<bool> MutateStoredAsync<T>(string key, string typeName, string id, Func<T, bool> eligible, Action<JsonObject> mutate, JsonTypeInfo<T>? typeInfo, CancellationToken ct) where T : class
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (raw, existing) = await this.GetRawEnvelopeAsync(key).ConfigureAwait(false);
+            var current = this.MaterializeEnvelope(existing, typeInfo);
+            if (current == null || !eligible(current))
+                return false;
+
+            var originalJson = RedisDocument.GetDataJson(existing!) ?? "{}";
+            var node = JsonNode.Parse(originalJson)!.AsObject();
+            mutate(node);
+            var updatedJson = node.ToJsonString();
+            var envelope = RedisDocument.BuildEnvelope(id, typeName, updatedJson, DateTime.UtcNow,
+                existing![RedisDocument.Version] != null ? RedisDocument.GetVersion(existing) : null, RedisDocument.GetCreatedAt(existing));
+
+            var written = await this.PersistAsync(key, envelope, typeName, id, RedisWriteGuard.Match, null,
+                this.UniqueEntries(typeName, originalJson, () => current),
+                this.UniqueEntries(typeName, updatedJson, () => this.Materialize(updatedJson, typeInfo)!),
+                ct, raw).ConfigureAwait(false);
+            if (written)
+                return true;
+            if (attempt >= MaxMutateAttempts)
+                throw new ConcurrencyException(typeName, id, RedisDocument.GetVersion(existing));
+            // A randomized pause so writers that collided don't collide again in lockstep.
+            await Task.Delay(Random.Shared.Next(1, 10 * Math.Min(attempt, 8)), ct).ConfigureAwait(false);
+        }
     }
 
     // ── Get / GetDiff ───────────────────────────────────────────────────
@@ -882,8 +1005,12 @@ return 1";
                 var doc = this.MaterializeEnvelope(env, typeInfo);
                 eligible = doc != null && this.PassesGlobalFilters(doc);
             }
-            if (eligible && await this.DeleteDocumentAsync(typeName, this.IdFromDocKey(typeName, key)).ConfigureAwait(false))
+            var id = this.IdFromDocKey(typeName, key);
+            if (eligible && await this.DeleteDocumentAsync(typeName, id).ConfigureAwait(false))
+            {
+                await this.DeleteBlobsAsync<T>(id, typeName).ConfigureAwait(false);
                 deleted++;
+            }
         }
 
         await this.RunAfterBulkAsync(bulkCtx, deleted, cancellationToken).ConfigureAwait(false);
@@ -897,16 +1024,15 @@ return 1";
     {
         await this.EnsureModulesAsync(cancellationToken).ConfigureAwait(false);
         this.Log("Redis CLEAR ALL");
-        var server = this.GetServer();
-        var keys = new List<RedisKey>();
-        // Unique-index reservations go with the documents they guard.
-        foreach (var pattern in new[] { $"{this.keyPrefix}doc:*", $"{this.keyPrefix}uq:*" })
+        // Unique-index reservations and blob payloads go with the documents they belong to.
+        var prefix = EscapeGlob(this.keyPrefix);
+        foreach (var pattern in new[] { $"{prefix}doc:*", $"{prefix}uq:*", $"{prefix}blob:*", $"{prefix}blobset:*" })
         {
-            await foreach (var key in server.KeysAsync(database: this.db.Database, pattern: pattern).WithCancellation(cancellationToken).ConfigureAwait(false))
-                keys.Add(key);
+            var keys = await this.ScanPatternAsync(pattern, cancellationToken).ConfigureAwait(false);
+            // One DEL per key: under Redis Cluster a multi-key DEL across hash slots is refused.
+            foreach (var key in keys)
+                await this.db.KeyDeleteAsync(key).ConfigureAwait(false);
         }
-        if (keys.Count > 0)
-            await this.db.KeyDeleteAsync(keys.ToArray()).ConfigureAwait(false);
     }
 
     // ── Batch remove (native loop) ──────────────────────────────────────
@@ -921,13 +1047,35 @@ return 1";
         await this.EnsureModulesAsync(cancellationToken).ConfigureAwait(false);
 
         var removed = 0;
+        if (!this.IsBatchRemoveFastEligible<T>())
+        {
+            // Filters, interceptors and blob sidecars all live in the single-document Remove.
+            foreach (var id in ids)
+            {
+                if (await this.Remove<T>(id, cancellationToken).ConfigureAwait(false))
+                    removed++;
+            }
+            return removed;
+        }
+
         foreach (var id in ids)
         {
-            if (await this.DeleteDocumentAsync(typeName, accessor.ResolveId(id)).ConfigureAwait(false))
+            var resolved = accessor.ResolveId(id);
+            if (await this.DeleteDocumentAsync(typeName, resolved).ConfigureAwait(false))
+            {
                 removed++;
+                this.PublishChange<T>(DocumentChangeType.Removed, resolved, null);
+            }
         }
         return removed;
     }
+
+    // The bare delete loop is only equivalent to Remove for a plain type: no global query filters to honour, no
+    // per-document interceptor to run (or a suppression scope silencing them), and no blob sidecar to cascade.
+    bool IsBatchRemoveFastEligible<T>() where T : class
+        => this.options.ResolveQueryFilters(typeof(T)).Count == 0
+        && this.options.ResolveBlobMappings(typeof(T)).Count == 0
+        && (!this.HasPerDocInterceptors || DocumentOperationScope.Suppressed);
 
     // ── Unit of work (compensating apply) ───────────────────────────────
 
@@ -985,21 +1133,28 @@ return 1";
         // Terms are OR-combined (contract). Escape then join with the RediSearch union operator.
         var terms = searchText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var queryString = terms.Length == 0 ? "*" : string.Join(" | ", terms.Select(RedisSearchQueryBuilder.EscapeText));
-        var fetch = filter == null ? maxResults : maxResults * 4;
-
-        var q = new Query(queryString).SetWithScores().SetNoContent().Limit(0, fetch).Dialect(2);
-        var result = await this.ft.SearchAsync(this.IndexName(typeName), q).ConfigureAwait(false);
-
+        var page = filter == null ? maxResults : maxResults * 4;
         var postFilter = filter == null ? null : ExpressionInterpreter.Interpret(filter);
         var results = new List<FullTextResult<T>>();
-        foreach (var doc in result.Documents)
+
+        // The filter runs client-side, so a page can come back short of maxResults after filtering: keep paging
+        // through the ranked hits until the result is full or the index has no more.
+        var offset = 0;
+        var exhausted = false;
+        while (results.Count < maxResults && !exhausted)
         {
-            if (results.Count >= maxResults)
-                break;
-            var env = await this.GetEnvelopeAsync(doc.Id).ConfigureAwait(false);
-            var model = this.MaterializeEnvelope(env, typeInfo);
-            if (model != null && (postFilter == null || postFilter(model)))
-                results.Add(new FullTextResult<T> { Document = model, Score = doc.Score });
+            ct.ThrowIfCancellationRequested();
+            var q = new Query(queryString).SetWithScores().SetNoContent().Limit(offset, page).Dialect(2);
+            var result = await this.ft.SearchAsync(this.IndexName(typeName), q).ConfigureAwait(false);
+            foreach (var doc in result.Documents.TakeWhile(_ => results.Count < maxResults))
+            {
+                var env = await this.GetEnvelopeAsync(doc.Id).ConfigureAwait(false);
+                var model = this.MaterializeEnvelope(env, typeInfo);
+                if (model != null && (postFilter == null || postFilter(model)))
+                    results.Add(new FullTextResult<T> { Document = model, Score = doc.Score });
+            }
+            offset += page;
+            exhausted = result.Documents.Count < page || offset >= result.TotalResults;
         }
         return results;
     }
@@ -1029,28 +1184,38 @@ return 1";
         var field = this.IndexFieldsFor<T>().First(f => f.Kind == RedisFieldKind.Vector);
         var blob = MemoryMarshalToBytes(query.Span);
         var fetch = filter == null ? k : k * 4;
-
-        var q = new Query($"*=>[KNN {fetch} @{field.Alias} $vec AS __vscore]")
-            .AddParam("vec", blob)
-            .SetSortBy("__vscore")
-            .ReturnFields("__vscore")
-            .Limit(0, fetch)
-            .Dialect(2);
-
-        var result = await this.ft.SearchAsync(this.IndexName(typeName), q).ConfigureAwait(false);
         var postFilter = filter == null ? null : ExpressionInterpreter.Interpret(filter);
         var results = new List<VectorResult<T>>();
-        foreach (var doc in result.Documents)
+
+        // The filter runs client-side, so the nearest `fetch` hits can filter down to fewer than k. KNN has no
+        // offset, so widen the neighbourhood (doubling) and evaluate only the hits past the ones already seen,
+        // until k results are found or the index returns fewer hits than asked for (exhausted).
+        var seen = 0;
+        var exhausted = false;
+        while (results.Count < k && !exhausted)
         {
-            if (results.Count >= k)
-                break;
-            var env = await this.GetEnvelopeAsync(doc.Id).ConfigureAwait(false);
-            var model = this.MaterializeEnvelope(env, typeInfo);
-            if (model != null && (postFilter == null || postFilter(model)))
+            ct.ThrowIfCancellationRequested();
+            var q = new Query($"*=>[KNN {fetch} @{field.Alias} $vec AS __vscore]")
+                .AddParam("vec", blob)
+                .SetSortBy("__vscore")
+                .ReturnFields("__vscore")
+                .Limit(0, fetch)
+                .Dialect(2);
+
+            var result = await this.ft.SearchAsync(this.IndexName(typeName), q).ConfigureAwait(false);
+            foreach (var doc in result.Documents.Skip(seen).TakeWhile(_ => results.Count < k))
             {
-                var score = doc.GetProperties().FirstOrDefault(p => p.Key == "__vscore").Value;
-                results.Add(new VectorResult<T> { Document = model, Score = score.IsNull ? float.NaN : (float)(double)score });
+                var env = await this.GetEnvelopeAsync(doc.Id).ConfigureAwait(false);
+                var model = this.MaterializeEnvelope(env, typeInfo);
+                if (model != null && (postFilter == null || postFilter(model)))
+                {
+                    var score = doc.GetProperties().FirstOrDefault(p => p.Key == "__vscore").Value;
+                    results.Add(new VectorResult<T> { Document = model, Score = score.IsNull ? float.NaN : (float)(double)score });
+                }
             }
+            seen = result.Documents.Count;
+            exhausted = result.Documents.Count < fetch;
+            fetch *= 2;
         }
         return results;
     }
@@ -1191,14 +1356,42 @@ return 1";
         return this.mux.GetServer(endpoints[0]);
     }
 
-    async Task<List<string>> ScanKeysAsync(string typeName, CancellationToken ct)
+    // Every primary the multiplexer knows: under Redis Cluster each one owns a share of the keyspace, so a scan of
+    // just the first endpoint would miss most keys. Replicas are skipped — they mirror a primary.
+    IEnumerable<IServer> PrimaryServers()
+        => this.mux.GetEndPoints()
+            .Select(ep => this.mux.GetServer(ep))
+            .Where(server => server.IsConnected && !server.IsReplica);
+
+    /// <summary>SCANs <paramref name="pattern"/> across every primary. The pattern is a Redis glob: escape any
+    /// literal part of it with <see cref="EscapeGlob"/>.</summary>
+    internal async Task<List<string>> ScanPatternAsync(string pattern, CancellationToken ct)
     {
-        var server = this.GetServer();
         var keys = new List<string>();
-        await foreach (var key in server.KeysAsync(database: this.db.Database, pattern: this.DocScanPattern(typeName)).WithCancellation(ct).ConfigureAwait(false))
-            keys.Add(key!);
+        foreach (var server in this.PrimaryServers())
+        {
+            await foreach (var key in server.KeysAsync(database: this.db.Database, pattern: pattern).WithCancellation(ct).ConfigureAwait(false))
+                keys.Add(key!);
+        }
         return keys;
     }
+
+    /// <summary>Escapes the Redis glob metacharacters (<c>* ? [ ] \</c>) in a literal key fragment, so a type name
+    /// or namespace containing them matches only itself in a SCAN pattern.</summary>
+    internal static string EscapeGlob(string literal)
+    {
+        var sb = new System.Text.StringBuilder(literal.Length + 4);
+        foreach (var c in literal)
+        {
+            if (c is '*' or '?' or '[' or ']' or '\\')
+                sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    Task<List<string>> ScanKeysAsync(string typeName, CancellationToken ct)
+        => this.ScanPatternAsync(this.DocScanPattern(typeName), ct);
 
     // Resolves candidate keys: an FT.SEARCH pushdown over indexed conjuncts when possible, else a full scan.
     // The caller re-applies the full predicate client-side, so the candidate set need only be a superset.
@@ -1262,8 +1455,12 @@ return 1";
         {
             var env = await this.GetEnvelopeAsync(key).ConfigureAwait(false);
             var doc = this.MaterializeEnvelope(env, typeInfo);
-            if (doc != null && compiled.All(p => p(doc)) && await this.DeleteDocumentAsync(typeName, this.IdFromDocKey(typeName, key)).ConfigureAwait(false))
+            var id = this.IdFromDocKey(typeName, key);
+            if (doc != null && compiled.All(p => p(doc)) && await this.DeleteDocumentAsync(typeName, id).ConfigureAwait(false))
+            {
+                await this.DeleteBlobsAsync<T>(id, typeName).ConfigureAwait(false);
                 deleted++;
+            }
         }
         return deleted;
     }
@@ -1275,30 +1472,15 @@ return 1";
         var typeName = this.ResolveTypeName<T>();
         var compiled = predicates.Select(ExpressionInterpreter.Interpret).ToList();
         var keys = await this.ResolveCandidateKeysAsync(predicates, ct).ConfigureAwait(false);
-        var now = DateTime.UtcNow;
         var updated = 0;
         foreach (var key in keys)
         {
-            var env = await this.GetEnvelopeAsync(key).ConfigureAwait(false);
-            var dataJson = env == null ? null : RedisDocument.GetDataJson(env);
-            var doc = dataJson == null ? null : this.Materialize(dataJson, typeInfo);
-            if (doc != null)
-                this.StampFromEnvelope(doc, env!, typeInfo);
-            if (doc != null && compiled.All(p => p(doc)))
-            {
-                var node = JsonNode.Parse(dataJson!)!.AsObject();
-                Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-                var docId = env![RedisDocument.Id]!.GetValue<string>();
-                var updatedJson = node.ToJsonString();
-                var envelope = RedisDocument.BuildEnvelope(docId, typeName, updatedJson, now,
-                    env[RedisDocument.Version] != null ? RedisDocument.GetVersion(env) : null, RedisDocument.GetCreatedAt(env));
-                var current = doc;
-                await this.PersistAsync(key, envelope, typeName, docId, RedisWriteGuard.None, null,
-                    this.UniqueEntries(typeName, dataJson!, () => current),
-                    this.UniqueEntries(typeName, updatedJson, () => this.Materialize(updatedJson, typeInfo)!),
-                    ct).ConfigureAwait(false);
+            // The predicate is re-checked against each fresh read, so a document that stopped matching between the
+            // candidate scan and the write is left alone.
+            if (await this.MutateStoredAsync(key, typeName, this.IdFromDocKey(typeName, key), (T doc) => compiled.All(p => p(doc)),
+                    node => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions),
+                    typeInfo, ct).ConfigureAwait(false))
                 updated++;
-            }
         }
         return updated;
     }

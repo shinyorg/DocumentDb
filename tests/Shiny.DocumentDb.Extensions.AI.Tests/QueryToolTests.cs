@@ -281,4 +281,61 @@ public class QueryToolTests
         Assert.Equal(2, doc.RootElement.GetProperty("limit").GetInt32());
         Assert.Equal(2, doc.RootElement.GetProperty("count").GetInt32());
     }
+
+    [Fact]
+    public async Task Accepts_Numbers_Sent_As_Strings()
+    {
+        // Models frequently quote numeric arguments; that must page, not throw out of the tool.
+        using var fixture = new AIToolsFixture();
+        await fixture.SeedCustomers();
+
+        var result = await fixture.InvokeTool("customer_query", new()
+        {
+            ["limit"] = JsonSerializer.SerializeToElement("2"),
+            ["offset"] = JsonSerializer.SerializeToElement("1")
+        });
+
+        var json = JsonSerializer.Serialize(result);
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(2, doc.RootElement.GetProperty("limit").GetInt32());
+        Assert.Equal(1, doc.RootElement.GetProperty("offset").GetInt32());
+        Assert.Equal(2, doc.RootElement.GetProperty("count").GetInt32());
+    }
+}
+
+public class AIArgumentsTests
+{
+    [Fact]
+    public void Numeric_Strings_Parse_For_Every_Numeric_Type()
+    {
+        var args = new Microsoft.Extensions.AI.AIFunctionArguments
+        {
+            ["i"] = JsonSerializer.SerializeToElement("42"),
+            ["l"] = JsonSerializer.SerializeToElement(" 9000000000 "),
+            ["d"] = JsonSerializer.SerializeToElement("1.5"),
+            ["b"] = JsonSerializer.SerializeToElement("true"),
+            ["raw"] = "7",
+            ["boxedLong"] = 12L
+        };
+
+        Assert.Equal(42, Internal.AIArguments.Get<int>(args, "i"));
+        Assert.Equal(9000000000L, Internal.AIArguments.Get<long>(args, "l"));
+        Assert.Equal(1.5, Internal.AIArguments.Get<double>(args, "d"));
+        Assert.True(Internal.AIArguments.Get<bool>(args, "b"));
+        Assert.Equal(7, Internal.AIArguments.Get<int>(args, "raw"));
+        Assert.Equal(12, Internal.AIArguments.Get<int>(args, "boxedLong"));
+    }
+
+    [Fact]
+    public void Unparseable_Values_Fall_Back_Instead_Of_Throwing()
+    {
+        var args = new Microsoft.Extensions.AI.AIFunctionArguments
+        {
+            ["text"] = JsonSerializer.SerializeToElement("fifty"),
+            ["obj"] = JsonSerializer.SerializeToElement(new { a = 1 })
+        };
+
+        Assert.Equal(50, Internal.AIArguments.Get(args, "text", 50));
+        Assert.Equal(50, Internal.AIArguments.Get(args, "obj", 50));
+    }
 }

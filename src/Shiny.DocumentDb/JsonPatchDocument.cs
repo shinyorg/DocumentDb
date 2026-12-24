@@ -21,7 +21,7 @@ public sealed class JsonPatchDocument<T> where T : class
     {
         var node = JsonSerializer.SerializeToNode(target, typeInfo)
             ?? throw new InvalidOperationException("Serialization produced null.");
-        ApplyOperations(node);
+        node = ApplyOperations(node);
         return JsonSerializer.Deserialize(node, typeInfo)
             ?? throw new InvalidOperationException("Deserialization produced null.");
     }
@@ -33,132 +33,208 @@ public sealed class JsonPatchDocument<T> where T : class
         var opts = options ?? this.options;
         var node = JsonSerializer.SerializeToNode(target, opts)
             ?? throw new InvalidOperationException("Serialization produced null.");
-        ApplyOperations(node);
+        node = ApplyOperations(node);
         return JsonSerializer.Deserialize<T>(node, opts!)
             ?? throw new InvalidOperationException("Deserialization produced null.");
     }
 
-    void ApplyOperations(JsonNode root)
+    /// <summary>
+    /// Applies the operations with RFC 6902 semantics: <c>add</c> inserts into arrays (with <c>-</c> appending)
+    /// and adds-or-sets object members; <c>remove</c>, <c>replace</c>, <c>move</c>/<c>copy</c> sources and
+    /// <c>test</c> require the target to exist. An invalid target throws <see cref="InvalidOperationException"/>.
+    /// </summary>
+    JsonNode ApplyOperations(JsonNode root)
     {
+        JsonNode? current = root;
         foreach (var op in Operations)
-            ApplyOp(root, op);
+            current = ApplyOp(current, op);
+
+        return current ?? throw new InvalidOperationException("The patch replaced the document with null.");
     }
 
-    static void ApplyOp(JsonNode root, JsonPatchOperation op)
+    static JsonNode? ApplyOp(JsonNode? root, JsonPatchOperation op)
     {
         var segments = ParsePath(op.Path);
         switch (op.Op)
         {
             case "add":
+                return Add(root, segments, ToNode(op.Value), op.Path);
+
             case "replace":
-                SetValue(root, segments, op.Value);
-                break;
+                return Replace(root, segments, ToNode(op.Value), op.Path);
+
             case "remove":
-                RemoveValue(root, segments);
-                break;
+                Remove(root, segments, op.Path);
+                return root;
+
             case "copy":
-                var sourceVal = GetValue(root, ParsePath(op.From!));
-                SetValue(root, segments, sourceVal != null
-                    ? JsonDocument.Parse(sourceVal.ToJsonString()).RootElement.Clone()
-                    : null);
-                break;
+            {
+                var from = RequireFrom(op);
+                var copied = Resolve(root, ParsePath(from), from)?.DeepClone();
+                return Add(root, segments, copied, op.Path);
+            }
+
             case "move":
-                var moveVal = GetValue(root, ParsePath(op.From!));
-                RemoveValue(root, ParsePath(op.From!));
-                SetValue(root, segments, moveVal != null
-                    ? JsonDocument.Parse(moveVal.ToJsonString()).RootElement.Clone()
-                    : null);
-                break;
+            {
+                var from = RequireFrom(op);
+                if (op.Path.StartsWith(from + "/", StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Cannot move '{from}' into its own child '{op.Path}'.");
+
+                if (from == op.Path)
+                    return root;
+
+                var fromSegments = ParsePath(from);
+                var moved = Resolve(root, fromSegments, from)?.DeepClone();
+                Remove(root, fromSegments, from);
+                return Add(root, segments, moved, op.Path);
+            }
+
             case "test":
-                var actual = GetValue(root, segments);
-                var expected = op.Value.HasValue
-                    ? JsonNode.Parse(op.Value.Value.GetRawText())
-                    : null;
-                if (!JsonNode.DeepEquals(actual, expected))
+            {
+                var actual = Resolve(root, segments, op.Path);
+                if (!JsonNode.DeepEquals(actual, ToNode(op.Value)))
                     throw new InvalidOperationException($"Test operation failed for path '{op.Path}'.");
-                break;
+                return root;
+            }
+
             default:
                 throw new NotSupportedException($"Unsupported patch operation: {op.Op}");
         }
     }
 
+    static string RequireFrom(JsonPatchOperation op)
+        => op.From ?? throw new InvalidOperationException($"The '{op.Op}' operation requires a 'from' path.");
+
+    static JsonNode? ToNode(JsonElement? value)
+        => value.HasValue ? JsonNode.Parse(value.Value.GetRawText()) : null;
+
     static string[] ParsePath(string path)
     {
-        if (string.IsNullOrEmpty(path) || path == "/")
+        // RFC 6901: "" is the whole document; every other pointer starts with '/'.
+        if (string.IsNullOrEmpty(path))
             return [];
 
-        // RFC 6901: skip the leading '/', split on '/', then un-escape each reference token
-        // ('~1' → '/' and '~0' → '~', in that order — the reverse of escaping).
+        if (path[0] != '/')
+            throw new InvalidOperationException($"Invalid JSON Pointer '{path}': it must be empty or start with '/'.");
+
+        // Split on '/', then un-escape each reference token ('~1' → '/' and '~0' → '~', in that order —
+        // the reverse of escaping).
         var segments = path[1..].Split('/');
         for (var i = 0; i < segments.Length; i++)
             segments[i] = segments[i].Replace("~1", "/").Replace("~0", "~");
         return segments;
     }
 
-    static JsonNode? GetValue(JsonNode root, string[] segments)
+    // RFC 6901 array index: "0" or a digit sequence without a leading zero.
+    static bool TryParseIndex(string token, out int index)
+    {
+        index = -1;
+        var wellFormed = token.Length > 0
+            && token.All(char.IsAsciiDigit)
+            && (token.Length == 1 || token[0] != '0');
+        return wellFormed && int.TryParse(token, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index);
+    }
+
+    static JsonNode? Resolve(JsonNode? root, string[] segments, string path)
     {
         var current = root;
         foreach (var seg in segments)
-        {
-            if (current is JsonObject obj)
-                current = obj[seg];
-            else if (current is JsonArray arr && int.TryParse(seg, out var idx))
-                current = arr[idx];
-            else
-                return null;
-        }
+            current = Child(current, seg, path);
         return current;
     }
 
-    static void SetValue(JsonNode root, string[] segments, JsonElement? value)
+    static JsonNode? Child(JsonNode? current, string seg, string path)
+    {
+        if (current is JsonObject obj)
+        {
+            if (!obj.TryGetPropertyValue(seg, out var value))
+                throw new InvalidOperationException($"Path '{path}' not found: member '{seg}' does not exist.");
+            return value;
+        }
+
+        if (current is JsonArray arr)
+        {
+            if (!TryParseIndex(seg, out var idx) || idx >= arr.Count)
+                throw new InvalidOperationException($"Path '{path}' not found: '{seg}' is not a valid index into an array of {arr.Count}.");
+            return arr[idx];
+        }
+
+        throw new InvalidOperationException($"Path '{path}' not found: cannot navigate '{seg}' into a scalar.");
+    }
+
+    static JsonNode? Add(JsonNode? root, string[] segments, JsonNode? value, string path)
     {
         if (segments.Length == 0)
-            throw new InvalidOperationException("Cannot set the root node.");
+            return value;
 
-        var parent = NavigateToParent(root, segments);
+        var parent = Resolve(root, segments[..^1], path);
         var key = segments[^1];
-        var nodeValue = value.HasValue ? JsonNode.Parse(value.Value.GetRawText()) : null;
 
         if (parent is JsonObject obj)
         {
-            obj[key] = nodeValue;
+            obj[key] = value;
         }
-        else if (parent is JsonArray arr && int.TryParse(key, out var idx))
+        else if (parent is JsonArray arr)
         {
-            if (idx == arr.Count)
-                arr.Add(nodeValue);
+            if (key == "-")
+            {
+                arr.Add(value);
+            }
             else
-                arr[idx] = nodeValue;
+            {
+                if (!TryParseIndex(key, out var idx) || idx > arr.Count)
+                    throw new InvalidOperationException($"Cannot add at '{path}': '{key}' is not a valid insertion index into an array of {arr.Count}.");
+                arr.Insert(idx, value);
+            }
         }
+        else
+        {
+            throw new InvalidOperationException($"Cannot add at '{path}': the parent is not an object or array.");
+        }
+
+        return root;
     }
 
-    static void RemoveValue(JsonNode root, string[] segments)
+    static JsonNode? Replace(JsonNode? root, string[] segments, JsonNode? value, string path)
+    {
+        if (segments.Length == 0)
+            return value;
+
+        var parent = Resolve(root, segments[..^1], path);
+        var key = segments[^1];
+
+        // Child() throws when the target does not exist — replace never creates.
+        Child(parent, key, path);
+        if (parent is JsonObject obj)
+        {
+            obj[key] = value;
+        }
+        else
+        {
+            TryParseIndex(key, out var idx);
+            ((JsonArray)parent!)[idx] = value;
+        }
+
+        return root;
+    }
+
+    static void Remove(JsonNode? root, string[] segments, string path)
     {
         if (segments.Length == 0)
             throw new InvalidOperationException("Cannot remove the root node.");
 
-        var parent = NavigateToParent(root, segments);
+        var parent = Resolve(root, segments[..^1], path);
         var key = segments[^1];
 
+        Child(parent, key, path);
         if (parent is JsonObject obj)
-            obj.Remove(key);
-        else if (parent is JsonArray arr && int.TryParse(key, out var idx))
-            arr.RemoveAt(idx);
-    }
-
-    static JsonNode NavigateToParent(JsonNode root, string[] segments)
-    {
-        var current = root;
-        for (var i = 0; i < segments.Length - 1; i++)
         {
-            var seg = segments[i];
-            if (current is JsonObject obj)
-                current = obj[seg] ?? throw new InvalidOperationException($"Path segment '{seg}' not found.");
-            else if (current is JsonArray arr && int.TryParse(seg, out var idx))
-                current = arr[idx] ?? throw new InvalidOperationException($"Array index '{idx}' not found.");
-            else
-                throw new InvalidOperationException($"Cannot navigate path segment '{seg}'.");
+            obj.Remove(key);
         }
-        return current;
+        else
+        {
+            TryParseIndex(key, out var idx);
+            ((JsonArray)parent!).RemoveAt(idx);
+        }
     }
 }

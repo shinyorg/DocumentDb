@@ -79,8 +79,9 @@ public class DocumentDbDocumentStore : MongoDbDocumentStore
 
     // Validates the DocumentDB server certificate against the supplied Amazon RDS CA bundle by building a
     // chain rooted in that bundle (custom trust store), rather than the machine trust store which does not
-    // contain the Amazon RDS roots.
-    static bool ValidateServerCertificate(
+    // contain the Amazon RDS roots. Only a chain error is recoverable here: a host-name mismatch or a missing
+    // certificate is rejected outright, so the custom trust store never bypasses host-name verification.
+    internal static bool ValidateServerCertificate(
         X509Certificate2Collection caCerts,
         X509Certificate? certificate,
         SslPolicyErrors errors)
@@ -88,7 +89,7 @@ public class DocumentDbDocumentStore : MongoDbDocumentStore
         if (errors == SslPolicyErrors.None)
             return true;
 
-        if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0)
+        if (certificate == null || errors != SslPolicyErrors.RemoteCertificateChainErrors)
             return false;
 
         using var chain = new X509Chain();
@@ -99,6 +100,10 @@ public class DocumentDbDocumentStore : MongoDbDocumentStore
         using var serverCert = new X509Certificate2(certificate);
         return chain.Build(serverCert);
     }
+
+    // Amazon DocumentDB does not accept an aggregation pipeline as an update, so ExecuteUpdate's
+    // Increment / Push / Pull / AddToSet use the classic $inc / $push / $pull / $addToSet operators.
+    protected override bool SupportsUpdatePipeline => false;
 
     // Amazon DocumentDB has no MongoDB $text index.
     public override bool SupportsFullText => false;

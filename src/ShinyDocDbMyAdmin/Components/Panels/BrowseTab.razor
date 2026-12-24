@@ -277,6 +277,9 @@
     readonly List<BrowseFilter> filters = [];
     readonly HashSet<string> selected = [];
 
+    /// <summary>The <see cref="ViewSignature"/> of the page last loaded, so a reload can tell a refresh from a new view.</summary>
+    string? loadedView;
+
     string search = "";
     int pageSize = 25;
     int pageNumber = 1;
@@ -398,7 +401,23 @@
                     this.columns.AddRange(DocumentAdminService.DefaultColumns(this.schema));
             }
 
+            // A selection is a set of rows you could see. Any change to what is shown - sort, search,
+            // filters, page size, page - makes it a set of rows you cannot, and a bulk delete would then
+            // remove documents that are no longer on screen. A plain refresh keeps it.
+            if (this.ViewSignature() != this.loadedView)
+                this.selected.Clear();
+
             this.page = await this.Admin.Browse(this.ProfileId, this.Table, this.TypeName, this.BuildQuery());
+
+            // Deleting the last row of the last page leaves the page number past the end ("3 / 2"):
+            // step back to the new last page rather than showing an empty one.
+            if (this.page.Rows.Count == 0 && this.pageNumber > this.page.PageCount)
+            {
+                this.pageNumber = this.page.PageCount;
+                this.page = await this.Admin.Browse(this.ProfileId, this.Table, this.TypeName, this.BuildQuery());
+            }
+
+            this.loadedView = this.ViewSignature();
         }
         catch (Exception ex)
         {
@@ -410,6 +429,17 @@
             this.busy = false;
         }
     }
+
+    /// <summary>Everything that decides which rows are on screen, as one comparable string.</summary>
+    string ViewSignature() => string.Join('\u001f',
+        this.pageNumber,
+        this.pageSize,
+        this.sort.Path,
+        this.sort.Descending,
+        this.search,
+        string.Join('\u001e', this.filters
+            .Where(f => !string.IsNullOrWhiteSpace(f.Path))
+            .Select(f => $"{f.Path}\u001d{f.Operator}\u001d{f.Value}")));
 
     BrowseQuery BuildQuery() => new()
     {

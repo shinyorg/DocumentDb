@@ -35,6 +35,8 @@ public partial class MongoDbDocumentStore
     /// RemoveProperty), <paramref name="providedJson"/> is null and the post-image is read back from the
     /// main collection. Removed writes store a null-body tombstone. No-op for non-temporal types.
     /// </summary>
+    const int HistoryMaxAttempts = 16;
+
     internal async Task AppendHistoryAsync<T>(string id, string typeName, TemporalOperation operation, string? providedJson, CancellationToken ct) where T : class
     {
         var mapping = this.options.ResolveTemporalMapping(typeof(T));
@@ -57,24 +59,37 @@ public partial class MongoDbDocumentStore
         var now = DateTime.UtcNow;
         var actor = mapping.CaptureActor?.Invoke();
 
-        // Close the currently-open version (there is at most one).
+        // Close the currently-open version (there is at most one), then append max + 1. A concurrent append for the
+        // same document can take that version first — the insert then collides on _id and is retried one higher
+        // (the retry's close also closes the row that writer just opened, which this version supersedes).
         var openFilter = Builders<BsonDocument>.Filter.And(docFilter, Builders<BsonDocument>.Filter.Eq("ValidTo", BsonNull.Value));
-        await histCol.UpdateManyAsync(openFilter, Builders<BsonDocument>.Update.Set("ValidTo", now), cancellationToken: ct).ConfigureAwait(false);
-
         var nextVersion = existing.Select(d => d["Version"].AsInt64).DefaultIfEmpty(0L).Max() + 1;
-        var newDoc = new BsonDocument
+        for (var attempt = 0; ; attempt++)
         {
-            { "_id", $"{typeName}:{id}:{nextVersion}" },
-            { "Id", id },
-            { "TypeName", typeName },
-            { "Version", nextVersion },
-            { "ValidFrom", now },
-            { "ValidTo", BsonNull.Value },
-            { "Operation", operation.ToString() },
-            { "Actor", actor == null ? BsonNull.Value : new BsonString(actor) },
-            { "Data", data == null ? BsonNull.Value : new BsonString(data) }
-        };
-        await histCol.InsertOneAsync(newDoc, cancellationToken: ct).ConfigureAwait(false);
+            await histCol.UpdateManyAsync(openFilter, Builders<BsonDocument>.Update.Set("ValidTo", now), cancellationToken: ct).ConfigureAwait(false);
+            var newDoc = new BsonDocument
+            {
+                { "_id", $"{typeName}:{id}:{nextVersion}" },
+                { "Id", id },
+                { "TypeName", typeName },
+                { "Version", nextVersion },
+                { "ValidFrom", now },
+                { "ValidTo", BsonNull.Value },
+                { "Operation", operation.ToString() },
+                { "Actor", actor == null ? BsonNull.Value : new BsonString(actor) },
+                { "Data", data == null ? BsonNull.Value : new BsonString(data) }
+            };
+            try
+            {
+                await histCol.InsertOneAsync(newDoc, cancellationToken: ct).ConfigureAwait(false);
+                break;
+            }
+            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey && attempt < HistoryMaxAttempts)
+            {
+                var latest = await histCol.Find(docFilter).ToListAsync(ct).ConfigureAwait(false);
+                nextVersion = latest.Select(d => d["Version"].AsInt64).DefaultIfEmpty(0L).Max() + 1;
+            }
+        }
 
         if (mapping.Retention == null && mapping.MaxVersions == null)
             return;

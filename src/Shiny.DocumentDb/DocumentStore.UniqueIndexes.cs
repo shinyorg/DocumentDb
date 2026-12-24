@@ -72,18 +72,14 @@ public partial class DocumentStore
         return new UniqueIndexSql(mapping.GetStorageName(tableName), mapping.GetJsonPaths(this.jsonOptions), keySql, filterSql, this.tenantIdAccessor != null);
     }
 
-    // Index DDL cannot run inside a unit's transaction — a benign failure aborts a PostgreSQL transaction and any DDL
-    // implicitly commits a MySQL one — and TransactionalDocumentStore's own table init is deliberately minimal. So
-    // before a transaction begins, fully initialize every table a unique index lives in.
-    async Task EnsureUniqueIndexTablesAsync(DocumentStoreSession session, CancellationToken ct)
+    // Table DDL cannot run inside a unit's transaction — a benign failure aborts a PostgreSQL transaction, any DDL
+    // implicitly commits a MySQL or Oracle one, and a rollback would drop a table the init cache still believes exists.
+    // So before a transaction begins, fully initialize every document table the store can write to (the default table
+    // plus every mapped one — a typed operation can't reach any other). Cached per process: after the first unit this
+    // is a dictionary lookup per table.
+    async Task EnsureDocumentTablesAsync(DocumentStoreSession session, CancellationToken ct)
     {
-        if (!this.options.Mappings.HasUniqueIndexes)
-            return;
-
-        var tables = this.options.Mappings.UniqueIndexes
-            .Select(m => this.options.ResolveTableName(TypeNameResolver.Resolve(m.DocumentType, this.options.TypeNameResolution)))
-            .Distinct(StringComparer.Ordinal);
-        foreach (var table in tables)
+        foreach (var table in this.options.AllDocumentTableNames())
             await this.EnsureTableInitializedAsync(session, table, ct).ConfigureAwait(false);
     }
 

@@ -431,47 +431,103 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
 
         var container = await this.GetContainerAsync<T>(cancellationToken).ConfigureAwait(false);
 
+        // An int / long id the store generates is max + 1, which a concurrent insert can take first — the create is
+        // then retried with a fresh id. A caller-supplied id that already exists is an error.
+        var generated = accessor.IsDefaultId(document) && accessor.Kind is IdKind.Int or IdKind.Long;
         var id = await this.ResolveInsertIdAsync(write, async accessor => accessor.Kind is IdKind.Int or IdKind.Long
             ? await this.GenerateNumericIdAsync(accessor, typeName, container, cancellationToken).ConfigureAwait(false)
             : this.GenerateId(accessor));
 
-        versionMapping?.SetVersion(document, 1);
         var preparedBlobs = this.PrepareBlobs(document);
-        var json = Serialize(document, typeInfo, this.jsonOptions);
-        var now = DateTimeOffset.UtcNow;
-        var cosmosDoc = new CosmosDocument
-        {
-            Id = id,
-            TypeName = typeName,
-            Data = json,
-            CreatedAt = FormatTimestamp(now),
-            UpdatedAt = FormatTimestamp(now)
-        };
-
-        this.Log($"CosmosDB CREATE {this.ResolveContainerName<T>()} Id={id}");
-        await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
         var uniqueIndexes = this.UniqueIndexesFor<T>();
-        if (uniqueIndexes.Count == 0)
+        var now = DateTimeOffset.UtcNow;
+        string json;
+        for (var attempt = 0; ; attempt++)
         {
-            try
+            versionMapping?.SetVersion(document, 1);
+            json = Serialize(document, typeInfo, this.jsonOptions);
+            var cosmosDoc = new CosmosDocument
             {
-                await container.CreateItemAsync(cosmosDoc, new PartitionKey(typeName), cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
-            {
-                throw new InvalidOperationException(
-                    $"A document of type '{typeName}' with Id '{id}' already exists.", ex);
-            }
+                Id = id,
+                TypeName = typeName,
+                Data = json,
+                CreatedAt = FormatTimestamp(now),
+                UpdatedAt = FormatTimestamp(now)
+            };
+
+            this.Log($"CosmosDB CREATE {this.ResolveContainerName<T>()} Id={id}");
+            // Blobs go first (a crash orphans bytes, never dangles metadata) — except under a store-generated id, which
+            // is only known to be this document's once the create lands.
+            if (!generated)
+                await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
+
+            var created = uniqueIndexes.Count == 0
+                ? await TryCreateAsync(container, cosmosDoc, cancellationToken).ConfigureAwait(false)
+                : await this.TryCreateWithUniqueIndexesAsync(container, cosmosDoc, this.UniqueEntriesOf(uniqueIndexes, typeName, typeInfo), cancellationToken).ConfigureAwait(false);
+            if (created)
+                break;
+            if (!generated || attempt >= AutoIdMaxAttempts)
+                throw new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.");
+
+            id = await this.GenerateNumericIdAsync(accessor, typeName, container, cancellationToken).ConfigureAwait(false);
+            accessor.SetId(document, id);
         }
-        else if (!await this.TryCreateWithUniqueIndexesAsync(container, cosmosDoc, this.UniqueEntriesOf(uniqueIndexes, typeName, typeInfo), cancellationToken).ConfigureAwait(false))
-        {
-            throw new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.");
-        }
+        if (generated)
+            await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
+
         this.StampWritten(document, typeInfo, now, inserted: true);
         await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Inserted, json, cancellationToken).ConfigureAwait(false);
         await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(document) ?? 1, cancellationToken).ConfigureAwait(false);
     }
 
+    // Retries an int / long auto-id insert gets when a concurrent writer claimed the same max + 1.
+    const int AutoIdMaxAttempts = 16;
+
+    // A transactional batch is capped at 100 operations and a 2 MB request; the size budget leaves headroom for the
+    // batch envelope around the serialized items.
+    const int BatchMaxOperations = 100;
+    const int BatchMaxBytes = 1_800_000;
+
+    // Create that reports an id collision (409) instead of throwing.
+    static async Task<bool> TryCreateAsync(Container container, CosmosDocument document, CancellationToken ct)
+    {
+        try
+        {
+            await container.CreateItemAsync(document, new PartitionKey(document.TypeName), cancellationToken: ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            return false;
+        }
+    }
+
+    // The serialized size of an item as a batch carries it: the body plus the envelope fields.
+    static int EstimateItemBytes(CosmosDocument doc)
+        => System.Text.Encoding.UTF8.GetByteCount(doc.Data) + System.Text.Encoding.UTF8.GetByteCount(doc.Id) * 2 + doc.TypeName.Length + 256;
+
+    // How many documents from `start` fit in one transactional batch under both the operation-count and the request-size
+    // cap (always at least one — a single oversized document is left for Cosmos to reject with 413).
+    static int NextBatchLength(IReadOnlyList<CosmosDocument> docs, int start)
+    {
+        var count = 0;
+        var bytes = 0;
+        while (start + count < docs.Count && count < BatchMaxOperations)
+        {
+            var size = EstimateItemBytes(docs[start + count]);
+            if (count > 0 && bytes + size > BatchMaxBytes)
+                break;
+            bytes += size;
+            count++;
+        }
+        return count;
+    }
+
+    /// <summary>
+    /// Inserts the documents in Cosmos DB transactional batches of at most 100 operations and 2 MB. Each batch is atomic,
+    /// but the call as a whole is not: when a later batch fails, the earlier ones stay committed (the exception reports
+    /// how many). Types with blob mappings are inserted one document at a time.
+    /// </summary>
     public Task<int> BatchInsert<T>(IEnumerable<T> documents, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("batch_insert", typeof(T).Name, () => this.BatchInsertImpl(documents, jsonTypeInfo, cancellationToken), r => r);
 
@@ -484,6 +540,16 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         var container = await this.GetContainerAsync<T>(cancellationToken).ConfigureAwait(false);
 
         var srcList = documents as IReadOnlyList<T> ?? documents.ToList();
+        if (srcList.Count == 0)
+            return 0;
+
+        // Blob sidecars are written per document (with the single Insert's ordering and id-collision handling).
+        if (this.BlobMappings<T>().Count > 0)
+        {
+            foreach (var document in srcList)
+                await this.Insert(document, typeInfo, cancellationToken).ConfigureAwait(false);
+            return srcList.Count;
+        }
 
         // Per-doc BeforeWrite before serialization.
         DocumentWriteContext[]? ctxs = null;
@@ -494,61 +560,55 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
             srcList = mutable;
         }
 
-        var docs = new List<CosmosDocument>();
-        long nextInt = -1;
+        if (accessor.Kind == IdKind.String && srcList.Any(d => accessor.IsDefaultId(d)))
+            throw new InvalidOperationException(
+                $"Insert requires a non-empty string Id on '{typeof(T).Name}'.");
+
+        // Which documents get a store-generated int / long id — those are regenerated if a concurrent insert takes them.
+        var generated = srcList.Select(d => accessor.Kind is IdKind.Int or IdKind.Long && accessor.IsDefaultId(d)).ToArray();
+        var docs = new CosmosDocument[srcList.Count];
         var now = DateTimeOffset.UtcNow;
 
-        foreach (var document in srcList)
+        async Task AssignAsync(int from)
         {
-            string id;
-            if (accessor.IsDefaultId(document))
+            long nextInt = -1;
+            for (var i = from; i < srcList.Count; i++)
             {
-                if (accessor.Kind == IdKind.String)
-                    throw new InvalidOperationException(
-                        $"Insert requires a non-empty string Id on '{typeof(T).Name}'.");
-
-                if (accessor.Kind is IdKind.Int or IdKind.Long)
+                var document = srcList[i];
+                string id;
+                if (generated[i])
                 {
-                    if (nextInt < 0)
-                    {
-                        var seed = await this.GenerateNumericIdAsync(accessor, typeName, container, cancellationToken).ConfigureAwait(false);
-                        nextInt = long.Parse(seed, CultureInfo.InvariantCulture);
-                    }
-                    else
-                    {
-                        nextInt++;
-                    }
+                    nextInt = nextInt < 0
+                        ? long.Parse(await this.GenerateNumericIdAsync(accessor, typeName, container, cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture)
+                        : nextInt + 1;
                     id = nextInt.ToString(CultureInfo.InvariantCulture);
+                    accessor.SetId(document, id);
+                }
+                else if (accessor.IsDefaultId(document))
+                {
+                    id = this.GenerateId(accessor);
+                    accessor.SetId(document, id);
                 }
                 else
                 {
-                    id = this.GenerateId(accessor);
+                    id = accessor.GetIdAsString(document);
                 }
-                accessor.SetId(document, id);
-            }
-            else
-            {
-                id = accessor.GetIdAsString(document);
-            }
 
-            versionMapping?.SetVersion(document, 1);
-            var json = Serialize(document, typeInfo, this.jsonOptions);
-            docs.Add(new CosmosDocument
-            {
-                Id = id,
-                TypeName = typeName,
-                Data = json,
-                CreatedAt = FormatTimestamp(now),
-                UpdatedAt = FormatTimestamp(now)
-            });
+                versionMapping?.SetVersion(document, 1);
+                docs[i] = new CosmosDocument
+                {
+                    Id = id,
+                    TypeName = typeName,
+                    Data = Serialize(document, typeInfo, this.jsonOptions),
+                    CreatedAt = FormatTimestamp(now),
+                    UpdatedAt = FormatTimestamp(now)
+                };
+            }
         }
 
-        if (docs.Count == 0)
-            return 0;
+        await AssignAsync(0).ConfigureAwait(false);
+        this.Log($"CosmosDB BATCH INSERT {docs.Length} docs into {this.ResolveContainerName<T>()}");
 
-        this.Log($"CosmosDB BATCH INSERT {docs.Count} docs into {this.ResolveContainerName<T>()}");
-
-        // CosmosDB transactional batch limited to 100 items per batch
         var totalInserted = 0;
         var uniqueIndexes = this.UniqueIndexesFor<T>();
         if (uniqueIndexes.Count > 0)
@@ -557,24 +617,40 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         }
         else
         {
-            foreach (var chunk in docs.Chunk(100))
+            // Each transactional batch (≤ 100 operations, ≤ 2 MB) is atomic on its own; across batches it is not — a
+            // failing batch leaves the earlier ones committed.
+            var start = 0;
+            var attempt = 0;
+            while (start < docs.Length)
             {
+                var chunk = docs.AsSpan(start, NextBatchLength(docs, start)).ToArray();
                 var batch = container.CreateTransactionalBatch(new PartitionKey(typeName));
                 foreach (var doc in chunk)
                     batch.CreateItem(doc);
 
                 using var batchResponse = await batch.ExecuteAsync(cancellationToken).ConfigureAwait(false);
-                if (!batchResponse.IsSuccessStatusCode)
+                var retryIds = !batchResponse.IsSuccessStatusCode
+                    && batchResponse.StatusCode == HttpStatusCode.Conflict
+                    && generated.Skip(start).Take(chunk.Length).Any(g => g)
+                    && attempt++ < AutoIdMaxAttempts;
+                if (retryIds)
                 {
-                    throw new InvalidOperationException(
-                        $"Batch insert failed with status {batchResponse.StatusCode}. " +
-                        "A document may have a duplicate Id.");
+                    // A store-generated id was taken by a concurrent insert; nothing of this batch was applied.
+                    await AssignAsync(start).ConfigureAwait(false);
                 }
-                totalInserted += chunk.Length;
+                else if (!batchResponse.IsSuccessStatusCode)
+                {
+                    throw BatchFailed(typeName, batchResponse.StatusCode, totalInserted);
+                }
+                else
+                {
+                    totalInserted += chunk.Length;
+                    start += chunk.Length;
+                }
             }
         }
 
-        for (var i = 0; i < docs.Count; i++)
+        for (var i = 0; i < docs.Length; i++)
         {
             this.StampWritten(srcList[i], typeInfo, now, inserted: true);
             await this.AppendHistoryAsync<T>(docs[i].Id, typeName, TemporalOperation.Inserted, docs[i].Data, cancellationToken).ConfigureAwait(false);
@@ -583,6 +659,19 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         }
 
         return totalInserted;
+    }
+
+    static InvalidOperationException BatchFailed(string typeName, HttpStatusCode status, int committed)
+    {
+        var reason = status switch
+        {
+            HttpStatusCode.Conflict => "A document has an Id that already exists (or is repeated in the batch).",
+            HttpStatusCode.RequestEntityTooLarge => "A document is too large for a Cosmos DB transactional batch (2 MB request limit).",
+            _ => "The transactional batch was rejected."
+        };
+        return new InvalidOperationException(
+            $"Batch insert of '{typeName}' failed with status {(int)status} ({status}). {reason} " +
+            $"{committed} document(s) from earlier batches were already committed.");
     }
 
     public Task Update<T>(T document, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -711,9 +800,9 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         var uniqueIndexes = this.UniqueIndexesFor<T>();
         var requestedVersion = versionMapping?.GetVersion(patch);
 
-        // With unique indexes both branches are guarded — the create fails when the document appeared since the read, and
-        // the merge is If-Match'd — so the keys claimed and released are diffed against the body actually replaced; a
-        // concurrent write re-runs the read.
+        // Both branches are guarded — the create fails when the document appeared since the read, and the merge is
+        // If-Match'd — so a concurrent write re-runs the read and merge instead of being lost (and with unique indexes the
+        // keys claimed and released are diffed against the body actually replaced).
         // Unlike the relational upsert, the branch taken is observable here: an insert also knows CreatedAt.
         var (writtenAt, inserted) = await this.RetryWhileDocumentChangesAsync(async () =>
         {
@@ -754,16 +843,15 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
 
                 this.Log($"CosmosDB UPSERT (insert) {this.ResolveContainerName<T>()} Id={id}");
                 await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
-                if (uniqueIndexes.Count == 0)
-                    await container.CreateItemAsync(cosmosDoc, new PartitionKey(typeName), cancellationToken: cancellationToken).ConfigureAwait(false);
-                else if (!await this.TryCreateWithUniqueIndexesAsync(container, cosmosDoc, this.UniqueEntriesOf(uniqueIndexes, typeName, typeInfo), cancellationToken).ConfigureAwait(false))
+                // Created concurrently since the read (409) — merge into it instead.
+                if (uniqueIndexes.Count == 0 && !await TryCreateAsync(container, cosmosDoc, cancellationToken).ConfigureAwait(false))
+                    throw new DocumentChangedException();
+                if (uniqueIndexes.Count > 0 && !await this.TryCreateWithUniqueIndexesAsync(container, cosmosDoc, this.UniqueEntriesOf(uniqueIndexes, typeName, typeInfo), cancellationToken).ConfigureAwait(false))
                     throw new DocumentChangedException(); // created concurrently — merge into it instead
                 return (written, true);
             }
             else
             {
-                int? guardVersion = null;
-                ItemRequestOptions? requestOptions = null;
                 if (versionMapping != null)
                 {
                     var expectedVersion = versionMapping.GetVersion(patch);
@@ -772,14 +860,6 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
                     if (expectedVersion > 0 && storedVersion != expectedVersion)
                         throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
                     versionMapping.SetVersion(patch, storedVersion + 1);
-
-                    // Only guard when the caller supplied a version to check against; a blind upsert
-                    // (version 0) keeps last-write-wins semantics. The ETag closes the read→replace race.
-                    if (expectedVersion > 0)
-                    {
-                        guardVersion = expectedVersion;
-                        requestOptions = new ItemRequestOptions { IfMatchEtag = existingEtag };
-                    }
                 }
 
                 var patchJson = Serialize(patch, typeInfo, this.jsonOptions);
@@ -791,27 +871,27 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
 
                 this.Log($"CosmosDB UPSERT (merge) {this.ResolveContainerName<T>()} Id={id}");
                 await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
+                // The merge is always If-Match the body it was computed from: a concurrent write (412) or delete (404)
+                // re-runs the read — where a versioned caller whose version is now stale gets ConcurrencyException —
+                // rather than being overwritten.
                 if (uniqueIndexes.Count == 0)
                 {
                     try
                     {
-                        await container.ReplaceItemAsync(existing, id, new PartitionKey(typeName), requestOptions, cancellationToken).ConfigureAwait(false);
+                        await container.ReplaceItemAsync(existing, id, new PartitionKey(typeName), new ItemRequestOptions { IfMatchEtag = existingEtag }, cancellationToken).ConfigureAwait(false);
                     }
-                    catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+                    catch (CosmosException ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
                     {
-                        throw new ConcurrencyException(typeName, id, guardVersion!.Value);
+                        throw new DocumentChangedException();
                     }
                 }
                 else
                 {
                     await this.ReplaceWithUniqueIndexesAsync(container, existing, previous, existingEtag,
                         this.UniqueEntriesOf(uniqueIndexes, typeName, typeInfo),
-                        status => status switch
-                        {
-                            HttpStatusCode.PreconditionFailed when guardVersion != null => new ConcurrencyException(typeName, id, guardVersion.Value),
-                            HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound => new DocumentChangedException(),
-                            _ => DocumentWriteFailed(typeName, id, status)
-                        },
+                        status => status is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound
+                            ? new DocumentChangedException()
+                            : DocumentWriteFailed(typeName, id, status),
                         cancellationToken).ConfigureAwait(false);
                 }
                 return (written, false);
@@ -1003,6 +1083,10 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         try
         {
             var response = await container.ReadItemAsync<CosmosDocument>(resolvedId, new PartitionKey(typeName), cancellationToken: cancellationToken).ConfigureAwait(false);
+            // A document hidden by a global query filter has no diff, as it has no Get.
+            var current = this.MaterializeItem(response.Resource, typeInfo, this.MetadataFor(typeInfo));
+            if (current == null || !this.PassesGlobalFilters(current))
+                return null;
             var originalJson = response.Resource.Data;
             var modifiedJson = Serialize(modified, typeInfo, this.jsonOptions);
             return JsonDiff.CreatePatch<T>(originalJson, modifiedJson, this.jsonOptions);
@@ -1070,22 +1154,32 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         var typeName = this.ResolveTypeName<T>();
         var container = await this.GetContainerAsync<T>(cancellationToken).ConfigureAwait(false);
 
-        var sql = $"SELECT VALUE COUNT(1) FROM c WHERE c.typeName = @typeName AND {DocumentsOnly}";
+        var sql = new System.Text.StringBuilder($"SELECT VALUE COUNT(1) FROM c WHERE c.typeName = @typeName AND {DocumentsOnly}");
         if (!string.IsNullOrWhiteSpace(whereClause))
-            sql += $" AND ({whereClause})";
+            sql.Append($" AND ({whereClause})");
 
-        var queryDef = new QueryDefinition(sql).WithParameter("@typeName", typeName);
-        BindParameters(queryDef, parameters);
-
-        this.Log(sql);
-        using var iterator = container.GetItemQueryIterator<int>(queryDef, requestOptions: new QueryRequestOptions
+        // Global query filters narrow the count exactly as they narrow Query<T>(): each is translated into the WHERE.
+        // Their parameters start at a high ordinal so they never collide with the caller's where-clause parameters.
+        var filterParams = new Dictionary<string, object?>();
+        var typeInfo = this.FindTypeInfo<T>(null);
+        foreach (var filter in this.options.ResolveQueryFilters(typeof(T)))
         {
-            PartitionKey = new PartitionKey(typeName)
-        });
+            var (filterSql, ps) = CosmosExpressionVisitor.Translate((Expression<Func<T, bool>>)filter.Predicate, this.jsonOptions, typeInfo, this.options.Mappings.SpatialJsonPathsFor(typeof(T)), GlobalFilterParameterStart + filterParams.Count);
+            sql.Append($" AND ({filterSql})");
+            foreach (var kv in ps)
+                filterParams[kv.Key] = kv.Value;
+        }
 
-        var result = await iterator.ReadNextAsync(cancellationToken).ConfigureAwait(false);
-        return result.FirstOrDefault();
+        var queryDef = new QueryDefinition(sql.ToString()).WithParameter("@typeName", typeName);
+        BindParameters(queryDef, parameters);
+        foreach (var kv in filterParams)
+            queryDef.WithParameter(kv.Key, kv.Value);
+
+        this.Log(sql.ToString());
+        return (int)await this.ExecuteCountQueryAsync(container, queryDef, typeName, cancellationToken).ConfigureAwait(false);
     }
+
+    const int GlobalFilterParameterStart = 10_000;
 
     public Task<bool> Remove<T>(object id, CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("remove", typeof(T).Name, () => this.RemoveImpl<T>(id, cancellationToken), r => r ? 1 : 0);
@@ -1231,45 +1325,102 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         Func<DocumentChange<T>, CancellationToken, Task> onChange,
         CancellationToken token) where T : class
     {
-        using var iterator = container.GetChangeFeedIterator<CosmosDocument>(
-            ChangeFeedStartFrom.Now(feedRange), ChangeFeedMode.LatestVersion);
         // The latest-version feed delivers the whole item, envelope included, so a change is stamped like a read.
         var metadata = this.MetadataFor(typeInfo);
         var idleDelay = TimeSpan.FromSeconds(2);
+        var start = ChangeFeedStartFrom.Now(feedRange);
+        string? continuation = null;
+        var failures = 0;
 
         try
         {
             while (!token.IsCancellationRequested)
             {
-                FeedResponse<CosmosDocument> response;
+                // A transient failure recreates the iterator from the last continuation token, so no change between the
+                // failure and the resume is skipped (or delivered twice).
+                using var iterator = container.GetChangeFeedIterator<CosmosDocument>(
+                    continuation == null ? start : ChangeFeedStartFrom.ContinuationToken(continuation),
+                    ChangeFeedMode.LatestVersion);
                 try
                 {
-                    response = await iterator.ReadNextAsync(token).ConfigureAwait(false);
+                    while (!token.IsCancellationRequested)
+                    {
+                        var response = await ReadChangesAsync(iterator, token).ConfigureAwait(false);
+                        failures = 0;
+                        if (response == null)
+                        {
+                            await Task.Delay(idleDelay, token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // Unique-index reservations share the partition but carry no body — they are not document changes.
+                            foreach (var doc in response.Where(d => d.Data != null))
+                                await this.DeliverChangeAsync(doc, typeInfo, metadata, onChange, token).ConfigureAwait(false);
+                            continuation = response.ContinuationToken;
+                        }
+                    }
                 }
-                catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotModified)
+                catch (Exception ex) when (IsTransient(ex) && !token.IsCancellationRequested)
                 {
-                    await Task.Delay(idleDelay, token).ConfigureAwait(false);
-                    continue;
-                }
-
-                if (response.StatusCode == HttpStatusCode.NotModified)
-                {
-                    await Task.Delay(idleDelay, token).ConfigureAwait(false);
-                    continue;
-                }
-
-                // Unique-index reservations share the partition but carry no body — they are not document changes.
-                foreach (var doc in response.Where(d => d.Data != null))
-                {
-                    var document = this.MaterializeItem(doc, typeInfo, metadata);
-                    await onChange(
-                        new DocumentChange<T> { ChangeType = DocumentChangeType.Updated, Id = doc.Id, Document = document },
-                        token).ConfigureAwait(false);
+                    failures++;
+                    var backoff = TimeSpan.FromMilliseconds(Math.Min(30_000, 500 * Math.Pow(2, Math.Min(failures, 6))));
+                    this.Log($"CosmosDB change feed on {container.Id} failed transiently ({ex.Message}); resuming in {backoff.TotalSeconds:0.#}s.");
+                    await Task.Delay(backoff, token).ConfigureAwait(false);
                 }
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            this.Log($"CosmosDB change feed on {container.Id} stopped: {ex}");
+            throw;
+        }
     }
+
+    // One page of changes, or null when there is nothing new yet (304).
+    static async Task<FeedResponse<CosmosDocument>?> ReadChangesAsync(FeedIterator<CosmosDocument> iterator, CancellationToken token)
+    {
+        try
+        {
+            var response = await iterator.ReadNextAsync(token).ConfigureAwait(false);
+            return response.StatusCode == HttpStatusCode.NotModified ? null : response;
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotModified)
+        {
+            return null;
+        }
+    }
+
+    // A handler that throws does not end the subscription: the failure is logged and the feed moves on.
+    async Task DeliverChangeAsync<T>(
+        CosmosDocument doc,
+        JsonTypeInfo<T>? typeInfo,
+        DocumentMetadataAccessor? metadata,
+        Func<DocumentChange<T>, CancellationToken, Task> onChange,
+        CancellationToken token) where T : class
+    {
+        try
+        {
+            var document = this.MaterializeItem(doc, typeInfo, metadata);
+            await onChange(
+                new DocumentChange<T> { ChangeType = DocumentChangeType.Updated, Id = doc.Id, Document = document },
+                token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+        {
+            this.Log($"CosmosDB change feed handler failed for {typeof(T).Name} '{doc.Id}': {ex}");
+        }
+    }
+
+    // Throttling, timeouts, unavailability and gone/retry-with are worth resuming after; anything else ends the feed.
+    static bool IsTransient(Exception ex) => ex switch
+    {
+        CosmosException c => c.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.ServiceUnavailable or HttpStatusCode.Gone or HttpStatusCode.InternalServerError
+            || (int)c.StatusCode == 449,
+        HttpRequestException or TimeoutException => true,
+        _ => false
+    };
 
     // ── Spatial queries ──────────────────────────────────────────────────
 
@@ -1289,7 +1440,7 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
         var geoJsonPoint = $"{{\"type\":\"Point\",\"coordinates\":[{center.Longitude.ToString(CultureInfo.InvariantCulture)},{center.Latitude.ToString(CultureInfo.InvariantCulture)}]}}";
 
         var sql = new StringBuilder();
-        sql.Append($"SELECT {SelectData(this.MetadataFor(typeInfo))} FROM c WHERE c.typeName = @typeName AND {DocumentsOnly} AND ST_DISTANCE(c.data.{mapping.JsonPath}, {geoJsonPoint}) <= @radius");
+        sql.Append($"SELECT {SelectData(this.MetadataFor(typeInfo))} FROM c WHERE c.typeName = @typeName AND {DocumentsOnly} AND ST_DISTANCE({DataPath(mapping.JsonPath)}, {geoJsonPoint}) <= @radius");
 
         var queryDef = new QueryDefinition(string.Empty);
         Dictionary<string, object?>? filterParams = null;
@@ -1347,7 +1498,7 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
             box.MinLongitude, box.MinLatitude, box.MaxLongitude, box.MaxLatitude);
 
         var sql = new StringBuilder();
-        sql.Append($"SELECT {SelectData(this.MetadataFor(typeInfo))} FROM c WHERE c.typeName = @typeName AND {DocumentsOnly} AND ST_WITHIN(c.data.{mapping.JsonPath}, {polygon})");
+        sql.Append($"SELECT {SelectData(this.MetadataFor(typeInfo))} FROM c WHERE c.typeName = @typeName AND {DocumentsOnly} AND ST_WITHIN({DataPath(mapping.JsonPath)}, {polygon})");
 
         Dictionary<string, object?>? filterParams = null;
         if (filter != null)
@@ -1396,7 +1547,7 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
             filterParams = translated.parameters;
         }
 
-        sql.Append($" ORDER BY ST_DISTANCE(c.data.{mapping.JsonPath}, {geoJsonPoint})");
+        sql.Append($" ORDER BY ST_DISTANCE({DataPath(mapping.JsonPath)}, {geoJsonPoint})");
         sql.Append(" OFFSET 0 LIMIT @count");
 
         var queryDef = new QueryDefinition(sql.ToString())
@@ -1607,8 +1758,15 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
             PartitionKey = new PartitionKey(typeName)
         });
 
-        var response = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
-        return response.FirstOrDefault();
+        // Every page is drained: Cosmos may answer an aggregate with empty or partial pages before the last one, so the
+        // partial counts are summed rather than trusting the first page.
+        long total = 0;
+        while (iterator.HasMoreResults)
+        {
+            var response = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
+            total += response.Sum();
+        }
+        return total;
     }
 
     internal async Task<double> ExecuteScalarDoubleQueryAsync(
@@ -1622,8 +1780,22 @@ public partial class CosmosDbDocumentStore : DocumentProviderBase, IDocumentStor
             PartitionKey = new PartitionKey(typeName)
         });
 
-        var response = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
-        return response.FirstOrDefault();
+        return await DrainScalarAsync(iterator, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The single value of a scalar aggregate query (<c>SELECT VALUE MAX(…)</c> and friends), draining every page — the
+    /// value can arrive after empty pages. Default when the query produced no value (an aggregate over no rows).
+    /// </summary>
+    internal static async Task<TValue> DrainScalarAsync<TValue>(FeedIterator<TValue> iterator, CancellationToken ct)
+    {
+        var values = new List<TValue>();
+        while (iterator.HasMoreResults)
+        {
+            var response = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
+            values.AddRange(response);
+        }
+        return values.Count == 0 ? default! : values[^1];
     }
 
     internal Task<Container> GetContainerForTypeAsync<T>(CancellationToken ct) => this.GetContainerAsync<T>(ct);

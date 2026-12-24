@@ -64,7 +64,11 @@ internal static class RedisSearchQueryBuilder
             // Only string/Guid tags are safe to encode; enums/bools serialize differently in the stored JSON.
             if (value is not string && value is not Guid)
                 return false;
-            var tag = EscapeTag(value.ToString()!);
+            // An empty value has no tag syntax (@f:{} is a query error) — leave it to the client-side predicate.
+            var text = value.ToString()!;
+            if (text.Length == 0)
+                return false;
+            var tag = EscapeTag(text);
             clause = op switch
             {
                 ExpressionType.Equal => $"@{field.Alias}:{{{tag}}}",

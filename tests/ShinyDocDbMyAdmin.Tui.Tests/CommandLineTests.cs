@@ -1,3 +1,7 @@
+using Microsoft.Extensions.DependencyInjection;
+using ShinyDocDbMyAdmin.Models;
+using ShinyDocDbMyAdmin.Providers;
+using ShinyDocDbMyAdmin.Services;
 using ShinyDocDbMyAdmin.Tui.Cli;
 
 namespace ShinyDocDbMyAdmin.Tui.Tests;
@@ -188,5 +192,36 @@ public sealed class CommandLineTests
             ["--ai-provider", "openai", "--ai-model", "gpt-4o", "--ai-writes", "everything"]);
 
         Assert.Contains("Unknown --ai-writes value", options.Error);
+    }
+
+    [Fact]
+    public async Task A_bundle_with_a_repeated_connection_id_is_refused_with_a_clear_error()
+    {
+        using var instance = new ScratchInstance();
+        var transfer = instance.Services.GetRequiredService<ConnectionTransferService>();
+
+        var bundle = new ConnectionBundle();
+        bundle.Connections.Add(new BundledConnection { Id = "dup", Name = "First", Provider = ProviderKind.Sqlite });
+        bundle.Connections.Add(new BundledConnection { Id = "dup", Name = "Second", Provider = ProviderKind.Sqlite });
+
+        var path = Path.Combine(instance.DataDirectory, "bundle.json");
+        await File.WriteAllTextAsync(path, ConnectionTransferService.Serialize(bundle), TestContext.Current.CancellationToken);
+
+        var error = new StringWriter();
+        var original = Console.Error;
+        Console.SetError(error);
+        int exit;
+        try
+        {
+            exit = await HeadlessTransfer.Import(transfer, path, TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            Console.SetError(original);
+        }
+
+        Assert.Equal(1, exit);
+        Assert.Contains("same connection id more than once", error.ToString());
+        Assert.Contains("'dup'", error.ToString());
     }
 }

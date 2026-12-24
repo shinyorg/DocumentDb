@@ -32,6 +32,7 @@ public sealed class EncryptionInventoryPortabilityTests : IAsyncLifetime
     PostgreSqlContainer container = null!;
     string directory = "";
     string profileId = "";
+    string readOnlyProfileId = "";
     DocumentAdminService admin = null!;
     ConnectionManager connections = null!;
 
@@ -51,7 +52,12 @@ public sealed class EncryptionInventoryPortabilityTests : IAsyncLifetime
                 ["ShinyDocDbMyAdmin:DataDirectory"] = this.directory,
                 ["ShinyDocDbMyAdmin:SecretKey"] = "test-key",
                 ["ConnectionStrings:store"] = this.container.GetConnectionString(),
-                ["Shiny:DocumentDb:store:Provider"] = "PostgreSql"
+                ["Shiny:DocumentDb:store:Provider"] = "PostgreSql",
+                // The same database again, read-only: the console's rolled-back READ ONLY transaction is
+                // PostgreSQL-specific, so it is exercised here rather than only on SQLite.
+                ["ConnectionStrings:storero"] = this.container.GetConnectionString(),
+                ["Shiny:DocumentDb:storero:Provider"] = "PostgreSql",
+                ["Shiny:DocumentDb:storero:ReadOnly"] = "true"
             })
             .Build();
 
@@ -61,7 +67,8 @@ public sealed class EncryptionInventoryPortabilityTests : IAsyncLifetime
         var providedAi = new ProvidedAiSettings(configuration, NullLogger<ProvidedAiSettings>.Instance);
         var profiles = new ProfileStore(paths, protector, provided, providedAi, new DemoMode(configuration, NullLogger<DemoMode>.Instance));
 
-        this.profileId = provided.Profiles.Single().Id;
+        this.profileId = provided.Profiles.Single(p => !p.ReadOnly).Id;
+        this.readOnlyProfileId = provided.Profiles.Single(p => p.ReadOnly).Id;
         this.connections = new ConnectionManager(profiles, NullLogger<ConnectionManager>.Instance);
         this.admin = new DocumentAdminService(this.connections, NullLogger<DocumentAdminService>.Instance);
     }
@@ -111,6 +118,18 @@ public sealed class EncryptionInventoryPortabilityTests : IAsyncLifetime
             try { Directory.Delete(this.directory, recursive: true); }
             catch (IOException) { /* not a test failure */ }
         }
+    }
+
+    [Fact]
+    public async Task AReadOnlyConsole_RunsReadsInARolledBackReadOnlyTransaction()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var result = await this.admin.ExecuteSql(this.readOnlyProfileId, $"SELECT COUNT(*) FROM {Table}", ct: ct);
+        Assert.Equal("8", result.Rows[0][0]);
+
+        // A side effect the keyword guard does not know about is still refused by the transaction itself.
+        var readOnly = await this.admin.ExecuteSql(this.readOnlyProfileId, "SHOW transaction_read_only", ct: ct);
+        Assert.Equal("on", readOnly.Rows[0][0]);
     }
 
     [Fact]

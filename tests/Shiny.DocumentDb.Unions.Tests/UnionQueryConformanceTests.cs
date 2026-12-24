@@ -177,6 +177,9 @@ public class UnionSupportUnitTests
 
     public union Dates(DateTime, string);
 
+    // A dictionary case is stored as a JSON object, a list case as an array — different kinds, no classifier needed.
+    public union Bag(Dictionary<string, int>, List<int>);
+
     static readonly JsonSerializerOptions Options = new(JsonSerializerOptions.Default) { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     [Fact]
@@ -210,4 +213,17 @@ public class UnionSupportUnitTests
     [Fact]
     public void CasesOfTheSameJsonKind_Throw()
         => Assert.Throws<NotSupportedException>(() => Internal.UnionSupport.CaseTest(typeof(Dates), typeof(string), Options));
+
+    [Fact]
+    public void DictionaryCase_IsAnObject_NotAnArray()
+    {
+        // Regression: KindOf classified every IEnumerable (dictionaries included) as an array, so a dictionary
+        // case and a list case looked like the same JSON kind and the case test threw as ambiguous.
+        var dictionary = Internal.UnionSupport.CaseTest(typeof(Bag), typeof(Dictionary<string, int>), Options);
+        Assert.Equal(JsonValueKind.Object, dictionary.Kind);
+        Assert.Null(dictionary.DistinctProperty);
+
+        var list = Internal.UnionSupport.CaseTest(typeof(Bag), typeof(List<int>), Options);
+        Assert.Equal(JsonValueKind.Array, list.Kind);
+    }
 }

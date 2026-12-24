@@ -29,10 +29,22 @@ class RavenDbDocument
     /// <summary>Mirror of the mapped optimistic-concurrency version (when <c>MapVersionProperty</c> is used).</summary>
     public int? Version { get; set; }
 
-    /// <summary>The RavenDB document id for a logical (typeName, id) pair. A <c>/</c> separator keeps ids of
-    /// different types isolated within the single collection and never ends in <c>/</c> or <c>|</c> (which
-    /// would trigger server-side id generation).</summary>
-    public static string RavenId(string typeName, string id) => $"{typeName}/{id}";
+    /// <summary>
+    /// The RavenDB document id for a logical (typeName, id) pair. A <c>/</c> separator keeps ids of different types
+    /// isolated within the single collection. RavenDB generates a new id for one that ends in <c>/</c> or <c>|</c>, so a
+    /// logical id ending in either gets one extra <c>~</c> (after any it already ends with): <c>"a/"</c> becomes
+    /// <c>"a/~"</c> and <c>"a/~"</c> becomes <c>"a/~~"</c>, so the mapping stays one-to-one. Every other id is used as is.
+    /// RavenDB ids are case-insensitive: ids differing only in case address the same document.
+    /// </summary>
+    public static string RavenId(string typeName, string id) => $"{typeName}/{EscapeTrailing(id)}";
+
+    internal const char TrailingEscape = '~';
+
+    static string EscapeTrailing(string id)
+    {
+        var core = id.TrimEnd(TrailingEscape);
+        return core.EndsWith('/') || core.EndsWith('|') ? id + TrailingEscape : id;
+    }
 
     /// <summary>The RavenDB id-prefix that selects every document of a type (for prefix streaming).</summary>
     public static string Prefix(string typeName) => $"{typeName}/";

@@ -10,6 +10,40 @@ public class SyncForwarderTests
     // ── Outbound: write → correct verb + identifier ─────────────────────────
 
     [Fact]
+    public async Task RolledBack_Transaction_Enqueues_Nothing()
+    {
+        using var h = new SyncHarness(sync => sync.Sync<TodoItem>());
+        await using (var session = h.Store.OpenSession())
+        {
+            await using var tx = await session.BeginTransaction();
+            session.Add(new TodoItem { Id = Guid.NewGuid(), Title = "discarded" });
+            await session.SaveChanges();
+            await tx.Rollback();
+        }
+
+        Assert.Empty(h.Manager.Queued);
+    }
+
+    [Fact]
+    public async Task Committed_Transaction_Enqueues_After_Commit()
+    {
+        using var h = new SyncHarness(sync => sync.Sync<TodoItem>());
+        var id = Guid.NewGuid();
+        await using (var session = h.Store.OpenSession())
+        {
+            await using var tx = await session.BeginTransaction();
+            session.Add(new TodoItem { Id = id, Title = "kept" });
+            await session.SaveChanges();
+            Assert.Empty(h.Manager.Queued);
+            await tx.Commit();
+        }
+
+        var op = Assert.Single(h.Manager.Queued);
+        Assert.Equal(SyncVerb.Create, op.Verb);
+        Assert.Equal(id.ToString(), op.Identifier);
+    }
+
+    [Fact]
     public async Task Insert_Enqueues_Create()
     {
         using var h = new SyncHarness(sync => sync.Sync<TodoItem>());

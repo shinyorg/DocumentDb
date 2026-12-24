@@ -240,6 +240,22 @@ public class BlobTests : IDisposable
     }
 
     [Fact]
+    public async Task Collection_item_metadata_is_queryable()
+    {
+        // Regression: collection items were written with PascalCase members (Length) while the translator
+        // targets the store's naming policy (length), so this query never matched.
+        var small = new BlobDoc { Id = "small" };
+        small.Attachments.Add(Payload("xs"), fileName: "s.txt");
+        var big = new BlobDoc { Id = "big" };
+        big.Attachments.Add(Payload(new string('x', 500)), fileName: "b.txt");
+        await this.store.Insert(small);
+        await this.store.Insert(big);
+
+        var large = await this.store.Query<BlobDoc>().Where(x => x.Attachments.Any(a => a.Length > 100)).ToList();
+        Assert.Equal("big", Assert.Single(large).Id);
+    }
+
+    [Fact]
     public async Task Batch_load_across_a_page_is_one_round_trip()
     {
         for (var i = 0; i < 5; i++)

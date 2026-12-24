@@ -31,7 +31,15 @@ ENV ASPNETCORE_HTTP_PORTS=8080
 EXPOSE 8080
 
 # Saved connections, saved queries and uploaded database files. Mount something here to keep them.
+# Created and handed to the app user before VOLUME, so a fresh named volume inherits that ownership.
+# A volume written by an older image (which ran as root) holds root-owned files; hand it over once with
+#   docker run --rm -u root -v <volume>:/data --entrypoint chown <image> -R 1654:1654 /data
 ENV ShinyDocDbMyAdmin__DataDirectory=/data
+RUN mkdir -p /data && chown -R $APP_UID:$APP_UID /data
 VOLUME /data
+
+# Not root: the app needs nothing a regular user lacks, and it parses files and connection strings
+# supplied by whoever can reach it. $APP_UID (1654) is the non-root user the .NET images ship.
+USER $APP_UID
 
 ENTRYPOINT ["dotnet", "ShinyDocDbMyAdmin.dll"]

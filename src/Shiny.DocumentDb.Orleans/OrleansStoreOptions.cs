@@ -46,11 +46,17 @@ static class OrleansDocumentStore
         OrleansStoreOptions options,
         IServiceProvider services,
         string defaultTable,
-        Action<DocumentStoreOptions, string> map
+        Action<DocumentStoreOptions, string> map,
+        string component,
+        params Type[] versionedTypes
     )
     {
         if (options.StoreFactory is not null)
-            return options.StoreFactory(services);
+        {
+            var supplied = options.StoreFactory(services);
+            OrleansSystemDocuments.EnsureVersioned(supplied, component, versionedTypes);
+            return supplied;
+        }
 
         if (options.DatabaseProvider is null)
             throw new InvalidOperationException(

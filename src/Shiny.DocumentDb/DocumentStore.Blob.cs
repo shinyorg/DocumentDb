@@ -342,6 +342,11 @@ public partial class DocumentStore : IBlobDocumentStore
 
         return await this.ExecuteAsync(tableName, async session =>
         {
+            // The blob sidecar is keyed by (Id, TypeName, BlobKey) alone, so on a multi-tenant store the owning
+            // document is checked first: another tenant's blob reads as absent, exactly like its document.
+            if (!await this.DocumentVisibleToTenantAsync(session, tableName, resolvedId, typeName, cancellationToken).ConfigureAwait(false))
+                return null;
+
             await using var cmd = session.CreateCommand();
             cmd.CommandText = this.provider.BuildBlobReadSql(tableName);
             AddParameter(cmd, "@id", resolvedId);
@@ -354,6 +359,21 @@ public partial class DocumentStore : IBlobDocumentStore
                 ? ReadBinary(reader, 0)
                 : null;
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    async Task<bool> DocumentVisibleToTenantAsync(DocumentStoreSession session, string tableName, string id, string typeName, CancellationToken ct)
+    {
+        if (this.tenantIdAccessor == null)
+            return true;
+
+        await using var cmd = session.CreateCommand();
+        cmd.CommandText = $"SELECT COUNT(*) FROM {Qt(tableName)} WHERE Id = @id AND TypeName = @typeName AND TenantId = @tenantId;";
+        AddParameter(cmd, "@id", id);
+        AddParameter(cmd, "@typeName", typeName);
+        this.AddTenantParam(cmd);
+        this.Log(cmd.CommandText);
+        var count = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return count is not null and not DBNull && Convert.ToInt64(count, System.Globalization.CultureInfo.InvariantCulture) > 0;
     }
 
     // ── self-load primitives (called by DocumentBlobLoader) ─────────────────

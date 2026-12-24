@@ -81,6 +81,19 @@ public class MariaDbDatabaseProvider : MySqlDatabaseProvider
         return statements;
     }
 
+    // information_schema.STATISTICS has no EXPRESSION column on MariaDB (it has no functional key parts to describe).
+    public override string BuildListAllIndexesSql(string tableName)
+        => $"""
+            SELECT INDEX_NAME,
+                   GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', '),
+                   NULL,
+                   NULL
+            FROM INFORMATION_SCHEMA.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{tableName}'
+            GROUP BY INDEX_NAME
+            ORDER BY INDEX_NAME;
+            """;
+
     // FOR SHARE is MySQL 8 syntax that MariaDB never adopted; LOCK IN SHARE MODE is its spelling of the same
     // shared row lock. FOR UPDATE is identical on both, so only the shared mode diverges.
     public override string BuildLockClause(LockMode mode) => mode switch

@@ -46,16 +46,24 @@ public static class ODataModelAdapter
         if (clause == null || clause.AllSelected)
             return null;
 
-        var paths = new List<string>();
-        foreach (var item in clause.SelectedItems.OfType<PathSelectItem>())
-        {
-            var segment = item.SelectedPath.LastSegment;
-            if (segment is PropertySegment prop)
-                paths.Add(prop.Property.Name);
-            else if (segment != null)
-                paths.Add(segment.Identifier);
-        }
+        // The whole path, not just its last segment: $select=Address/City selects the city INSIDE the address,
+        // and projecting a top-level "City" would read the wrong field (or none).
+        var paths = clause.SelectedItems
+            .OfType<PathSelectItem>()
+            .Select(item => SelectPath(item.SelectedPath))
+            .Where(path => path.Length > 0)
+            .ToList();
+
         return paths.Count == 0 ? null : string.Join(",", paths);
+    }
+
+    static string SelectPath(ODataSelectPath path)
+    {
+        var properties = path.OfType<PropertySegment>().Select(p => p.Property.Name).ToList();
+        if (properties.Count > 0)
+            return string.Join("/", properties);
+
+        return path.LastSegment?.Identifier ?? "";
     }
 
     static IReadOnlyList<ODataOrderByItem> ConvertOrderBy(OrderByClause clause)
@@ -150,6 +158,8 @@ public static class ODataModelAdapter
     {
         Microsoft.OData.Edm.Date d => d.ToString(),
         Microsoft.OData.Edm.TimeOfDay t => t.ToString(),
+        // An enum literal (Namespace.Tier'Gold') arrives as an ODataEnumValue; the engine binds enum members by name.
+        Microsoft.OData.ODataEnumValue e => e.Value,
         _ => value
     };
 }

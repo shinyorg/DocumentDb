@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 using Shiny.DocumentDb.Aspire.Client.Internal;
@@ -31,6 +32,11 @@ public static class DocumentStoreClientExtensions
     /// <see cref="DocumentStoreSettings.MultiTenant"/> for the common shared-table tenancy case, which
     /// wires <c>TenantIdAccessor</c> from a registered <see cref="ITenantResolver"/> automatically.
     /// </para>
+    /// <para>
+    /// Named options registered for the store's name (<c>services.Configure&lt;DocumentStoreOptions&gt;(name, …)</c>)
+    /// are applied too, before <paramref name="configureOptions"/> — the hook other integrations use to add the
+    /// mappings they rely on to a store the app registered.
+    /// </para>
     /// </summary>
     public static IServiceCollection AddDocumentStore(
         this IHostApplicationBuilder builder,
@@ -52,6 +58,17 @@ public static class DocumentStoreClientExtensions
             o.DatabaseProvider = DatabaseProviderFactory.Create(kind, connectionString, settings.PortableSpatial);
             if (settings.MultiTenant)
                 o.TenantIdAccessor = () => sp.GetRequiredService<ITenantResolver>().GetCurrentTenant();
+
+            // Other integrations contribute to this store as named options keyed by the store name
+            // (services.Configure<DocumentStoreOptions>(name, ...)) — e.g. Shiny.DocumentDb.Aspire.Orleans
+            // mapping the version properties its system documents CAS on. Applied before the app's own
+            // callbacks, so the app keeps the last word.
+            var contributions = sp
+                .GetServices<IConfigureOptions<DocumentStoreOptions>>()
+                .OfType<IConfigureNamedOptions<DocumentStoreOptions>>();
+            foreach (var contribution in contributions)
+                contribution.Configure(name, o);
+
             configureOptions?.Invoke(o);
             configureServiceOptions?.Invoke(sp, o);
         });

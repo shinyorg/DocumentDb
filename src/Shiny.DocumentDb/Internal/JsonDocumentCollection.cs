@@ -86,7 +86,7 @@ sealed class JsonDocumentCollection : IJsonDocumentCollection
         ArgumentNullException.ThrowIfNull(id);
         var resolvedId = this.target.Ids.ResolveId(id);
         return this.store.Tracker.Track("remove", this.Name,
-            () => this.store.RemoveRowCoreAsync(this.target, resolvedId, null, null, cancellationToken), r => r ? 1 : 0);
+            () => this.store.RemoveJsonCoreAsync(this.target, resolvedId, cancellationToken), r => r ? 1 : 0);
     }
 
     public Task<int> BatchRemove(IEnumerable<object> ids, CancellationToken cancellationToken = default)

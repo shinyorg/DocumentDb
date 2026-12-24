@@ -23,5 +23,6 @@
         <ProjectReference Include="..\..\src\Shiny.DocumentDb.Sqlite\Shiny.DocumentDb.Sqlite.csproj"/>
         <ProjectReference Include="..\..\src\Shiny.DocumentDb.Extensions.AI\Shiny.DocumentDb.Extensions.AI.csproj"/>
         <ProjectReference Include="..\..\src\Shiny.DocumentDb.Mcp\Shiny.DocumentDb.Mcp.csproj"/>
+        <ProjectReference Include="..\..\src\ShinyDocDbMcp\ShinyDocDbMcp.csproj"/>
     </ItemGroup>
 </Project>

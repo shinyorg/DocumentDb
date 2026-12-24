@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -33,8 +34,8 @@ sealed class JsonLaneIdAccessor : IJsonLaneIds
         return this.Kind switch
         {
             IdKind.Guid => node.GetValue<Guid>().ToString("N"),
-            IdKind.Int => node.GetValue<int>().ToString(),
-            IdKind.Long => node.GetValue<long>().ToString(),
+            IdKind.Int => node.GetValue<int>().ToString(CultureInfo.InvariantCulture),
+            IdKind.Long => node.GetValue<long>().ToString(CultureInfo.InvariantCulture),
             IdKind.String => node.GetValue<string>(),
             _ => throw new InvalidOperationException($"Unsupported Id kind: {this.Kind}")
         };
@@ -60,8 +61,8 @@ sealed class JsonLaneIdAccessor : IJsonLaneIds
     public string ResolveId(object id) => this.Kind switch
     {
         IdKind.Guid => id is Guid g ? g.ToString("N") : throw Mismatch(id),
-        IdKind.Int => id is int i ? i.ToString() : throw Mismatch(id),
-        IdKind.Long => id is long l ? l.ToString() : throw Mismatch(id),
+        IdKind.Int => id is int i ? i.ToString(CultureInfo.InvariantCulture) : throw Mismatch(id),
+        IdKind.Long => id is long l ? l.ToString(CultureInfo.InvariantCulture) : throw Mismatch(id),
         IdKind.String => id is string s ? s : throw Mismatch(id),
         _ => throw new InvalidOperationException($"Unsupported Id kind: {this.Kind}")
     };
@@ -75,8 +76,8 @@ sealed class JsonLaneIdAccessor : IJsonLaneIds
         doc[this.MemberName] = this.Kind switch
         {
             IdKind.Guid => JsonValue.Create(Guid.Parse(storageId)),
-            IdKind.Int => JsonValue.Create(int.Parse(storageId)),
-            IdKind.Long => JsonValue.Create(long.Parse(storageId)),
+            IdKind.Int => JsonValue.Create(int.Parse(storageId, CultureInfo.InvariantCulture)),
+            IdKind.Long => JsonValue.Create(long.Parse(storageId, CultureInfo.InvariantCulture)),
             IdKind.String => JsonValue.Create(storageId),
             _ => throw new InvalidOperationException($"Unsupported Id kind: {this.Kind}")
         };

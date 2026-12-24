@@ -56,19 +56,29 @@ public partial class LiteDbDocumentStore
     }
 
     // Runs a write in a LiteDB transaction when the type has unique indexes, so reservations and the document commit or
-    // roll back together. Inside a unit of work the thread's transaction is already open (BeginTrans returns false), so
-    // the write joins it and the unit decides the outcome.
+    // roll back together.
     TResult WithUniqueTransaction<T, TResult>(Func<TResult> work)
-    {
-        if (!this.HasUniqueIndexes<T>())
-            return work();
+        => this.HasUniqueIndexes<T>() ? this.WithTransaction(work) : work();
 
+    // Runs a write in a LiteDB transaction begun and ended on the calling thread. A false result (a compare-and-set
+    // that found the document changed) rolls back, as does an exception. Inside a unit of work the thread's
+    // transaction is already open (BeginTrans returns false), so the write joins it and the unit decides the outcome.
+    bool WithTransaction(Func<bool> work)
+        => this.WithTransaction<bool>(work, r => r);
+
+    TResult WithTransaction<TResult>(Func<TResult> work)
+        => this.WithTransaction(work, _ => true);
+
+    TResult WithTransaction<TResult>(Func<TResult> work, Func<TResult, bool> commit)
+    {
         var owns = this.db.BeginTrans();
         try
         {
             var result = work();
-            if (owns)
+            if (owns && commit(result))
                 this.db.Commit();
+            else if (owns)
+                this.db.Rollback();
             return result;
         }
         catch

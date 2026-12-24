@@ -17,6 +17,12 @@ namespace Shiny.DocumentDb.DynamoDb;
 /// (LiteDB model) after a single-partition native <c>Query</c>; optimistic concurrency is enforced with a
 /// conditional write on a top-level <c>Version</c> attribute.
 /// </summary>
+/// <remarks>
+/// <c>BatchInsert</c> writes through <c>TransactWriteItems</c> with every put conditioned on the id being free, so a
+/// duplicate id throws rather than overwriting. A transaction holds at most 100 items (fewer with unique-index
+/// reservations), so a larger batch is committed as several transactions: each is atomic, but a failure in a later
+/// one leaves the earlier ones written.
+/// </remarks>
 public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IChangeFeedDocumentStore, IUnitOfWorkEngine, IDisposable, IAsyncDisposable
 {
     /// <inheritdoc />
@@ -387,21 +393,18 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         if (items.Count == 0)
             return 0;
 
-        this.Log($"DynamoDB BATCH WRITE {items.Count} docs into {this.TableName}");
-        if (this.HasUniqueIndexes<T>())
+        // Every put is conditioned on the id being free (BatchWriteItem has no conditions, so a duplicate would
+        // silently overwrite). The puts go out as TransactWriteItems of at most 100 items, each atomic on its own;
+        // a batch larger than one transaction is not atomic across transactions.
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in items)
         {
-            await this.BatchInsertReservedAsync(items, typeName, partitionKey, typeInfo, srcList, cancellationToken).ConfigureAwait(false);
+            if (!seenIds.Add(item[DynamoDbDocument.Sk].S))
+                throw new InvalidOperationException($"A document of type '{typeName}' with Id '{item[DynamoDbDocument.Sk].S}' already exists.");
         }
-        else
-        {
-            foreach (var chunk in items.Chunk(BatchWriteChunkSize))
-            {
-                var writes = chunk
-                    .Select(i => new WriteRequest { PutRequest = new PutRequest { Item = i } })
-                    .ToList();
-                await this.BatchWriteWithRetryAsync(writes, cancellationToken).ConfigureAwait(false);
-            }
-        }
+
+        this.Log($"DynamoDB BATCH INSERT {items.Count} docs into {this.TableName}");
+        await this.BatchInsertReservedAsync(items, typeName, partitionKey, typeInfo, srcList, cancellationToken).ConfigureAwait(false);
 
         foreach (var document in srcList)
             this.StampWritten(document, typeInfo, now, inserted: true);
@@ -550,22 +553,25 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         await this.CompleteWriteAsync(write, id, versionMapping?.GetVersion(patch), DocumentChangeType.Updated, patch, cancellationToken).ConfigureAwait(false);
     }
 
-    async Task PutWithVersionGuardAsync(Dictionary<string, AttributeValue> item, string typeName, string id, int? expectedVersion, CancellationToken ct)
+    async Task<bool> PutWithVersionGuardAsync(Dictionary<string, AttributeValue> item, string typeName, string id, int? expectedVersion, CancellationToken ct, Dictionary<string, AttributeValue>? expected = null)
     {
         var request = new PutItemRequest { TableName = this.TableName, Item = item };
-        if (expectedVersion != null)
+        var condition = WriteCondition(expectedVersion, expected);
+        if (condition is { } c)
         {
-            request.ConditionExpression = "#v = :expected";
-            request.ExpressionAttributeNames = new Dictionary<string, string> { ["#v"] = DynamoDbDocument.VersionAttr };
-            request.ExpressionAttributeValues = new Dictionary<string, AttributeValue>
-            {
-                [":expected"] = new AttributeValue { N = expectedVersion.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) }
-            };
+            request.ConditionExpression = c.Expression;
+            request.ExpressionAttributeNames = c.Names;
+            request.ExpressionAttributeValues = c.Values;
         }
 
         try
         {
             await this.client.PutItemAsync(request, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (ConditionalCheckFailedException) when (expected != null)
+        {
+            return false;
         }
         catch (ConditionalCheckFailedException) when (expectedVersion != null)
         {
@@ -587,22 +593,13 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         var partitionKey = this.options.ResolvePartitionKey(typeof(T), typeName);
         await this.EnsureTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var existing = await this.GetItemAsync(partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse(DynamoDbDocument.GetData(existing))!.AsObject();
-        Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-        var json = GuardBodySize(node.ToJsonString(), typeName, resolvedId);
-        var item = this.BuildItem(typeof(T), partitionKey, resolvedId, json,
-            DynamoDbDocument.GetCreatedAt(existing), DynamoDbDocument.FormatTimestamp(DateTimeOffset.UtcNow), NullableVersion(existing));
-
         this.Log($"DynamoDB SET PROPERTY {this.TableName} sk={resolvedId} Path={jsonPath}");
-        await this.PutDocumentAsync(item, typeName, partitionKey, resolvedId, null,
-            this.UniqueEntries(typeName, DynamoDbDocument.GetData(existing), typeInfo, null),
-            this.UniqueEntries(typeName, json, typeInfo, null),
+        var updated = await this.MutateStoredAsync(typeName, partitionKey, resolvedId, null, this.PassesGlobalFilters,
+            node => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions),
             typeInfo, cancellationToken).ConfigureAwait(false);
-        return true;
+        if (updated)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return updated;
     }
 
     public Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -617,22 +614,54 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         var partitionKey = this.options.ResolvePartitionKey(typeof(T), typeName);
         await this.EnsureTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var existing = await this.GetItemAsync(partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse(DynamoDbDocument.GetData(existing))!.AsObject();
-        RemoveNestedProperty(node, jsonPath);
-        var json = GuardBodySize(node.ToJsonString(), typeName, resolvedId);
-        var item = this.BuildItem(typeof(T), partitionKey, resolvedId, json,
-            DynamoDbDocument.GetCreatedAt(existing), DynamoDbDocument.FormatTimestamp(DateTimeOffset.UtcNow), NullableVersion(existing));
-
         this.Log($"DynamoDB REMOVE PROPERTY {this.TableName} sk={resolvedId} Path={jsonPath}");
-        await this.PutDocumentAsync(item, typeName, partitionKey, resolvedId, null,
-            this.UniqueEntries(typeName, DynamoDbDocument.GetData(existing), typeInfo, null),
-            this.UniqueEntries(typeName, json, typeInfo, null),
+        var updated = await this.MutateStoredAsync(typeName, partitionKey, resolvedId, null, this.PassesGlobalFilters,
+            node => RemoveNestedProperty(node, jsonPath),
             typeInfo, cancellationToken).ConfigureAwait(false);
-        return true;
+        if (updated)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return updated;
+    }
+
+    const int MaxMutateAttempts = 16;
+
+    /// <summary>
+    /// Read-modify-write of one stored body, conditioned on the item still holding the body and timestamp that were
+    /// read — a write that lands in between makes the put fail, and the mutation is re-applied to a fresh read
+    /// instead of overwriting it. <paramref name="first"/> is an already-read item to start from (or null to read).
+    /// Returns false when the item is absent or <paramref name="eligible"/> rejects it.
+    /// </summary>
+    async Task<bool> MutateStoredAsync<T>(string typeName, string partitionKey, string id, Dictionary<string, AttributeValue>? first,
+        Func<T, bool> eligible, Action<JsonObject> mutate, JsonTypeInfo<T>? typeInfo, CancellationToken ct) where T : class
+    {
+        var existing = first;
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            existing ??= await this.GetItemAsync(partitionKey, id, ct).ConfigureAwait(false);
+            var current = existing == null ? null : this.Materialize(existing, typeInfo);
+            if (current == null || !eligible(current))
+                return false;
+
+            var data = DynamoDbDocument.GetData(existing!);
+            var node = JsonNode.Parse(data)!.AsObject();
+            mutate(node);
+            var json = GuardBodySize(node.ToJsonString(), typeName, id);
+            var item = this.BuildItem(typeof(T), partitionKey, id, json,
+                DynamoDbDocument.GetCreatedAt(existing!), DynamoDbDocument.FormatTimestamp(DateTimeOffset.UtcNow), NullableVersion(existing!));
+
+            var written = await this.PutDocumentAsync(item, typeName, partitionKey, id, null,
+                this.UniqueEntries(typeName, data, typeInfo, current),
+                this.UniqueEntries(typeName, json, typeInfo, null),
+                typeInfo, ct, existing).ConfigureAwait(false);
+            if (written)
+                return true;
+            if (attempt >= MaxMutateAttempts)
+                throw new ConcurrencyException(typeName, id, DynamoDbDocument.GetVersion(existing!));
+            // A randomized pause so writers that collided don't collide again in lockstep.
+            await Task.Delay(Random.Shared.Next(1, 10 * Math.Min(attempt, 8)), ct).ConfigureAwait(false);
+            existing = null;
+        }
     }
 
     public Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -704,7 +733,7 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         var partitionKey = this.ResolvePartitionKey<T>();
         await this.EnsureTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var condition = this.RewriteAttributes<T>(BindParameters(whereClause, parameters));
+        var condition = this.RewriteCondition<T>(whereClause, parameters);
         var statement = $"SELECT * FROM \"{this.TableName}\" WHERE pk = '{partitionKey.Replace("'", "''")}' AND ({condition})";
         this.Log($"DynamoDB PARTIQL {statement}");
 
@@ -729,36 +758,48 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         while (nextToken != null);
     }
 
-    // Rewrites bare promoted-property names in a user PartiQL condition to their native idx_ attribute names.
-    string RewriteAttributes<T>(string condition) where T : class
+    // Rewrites bare promoted-property names in a user PartiQL condition to their native idx_ attribute names and
+    // substitutes @name parameters with literals — in one pass, so a bound literal is never rescanned (a value that
+    // happens to spell a property name stays a value) and @id never eats the front of @idx.
+    string RewriteCondition<T>(string condition, object? parameters) where T : class
     {
+        var identifiers = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var m in this.ResolveIndexed(typeof(T)))
         {
             var clrLeaf = m.ClrPath.Contains('.') ? m.ClrPath[(m.ClrPath.LastIndexOf('.') + 1)..] : m.ClrPath;
-            condition = System.Text.RegularExpressions.Regex.Replace(
-                condition, $@"\b{System.Text.RegularExpressions.Regex.Escape(clrLeaf)}\b", m.AttributeName);
+            identifiers[clrLeaf] = m.AttributeName;
         }
-        return condition;
+
+        var literals = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (parameters != null)
+        {
+            foreach (var (key, value) in EnumerateParameters(parameters))
+                literals[key] = this.PartiQlLiteral(value);
+        }
+        return QueryTextRewriter.Rewrite(condition, identifiers, literals, '\'', '"');
     }
 
-    static string BindParameters(string clause, object? parameters)
+    string PartiQlLiteral(object? value)
     {
-        if (parameters == null)
-            return clause;
-        foreach (var (key, value) in EnumerateParameters(parameters))
-            clause = clause.Replace("@" + key, PartiQlLiteral(value));
-        return clause;
-    }
+        switch (value)
+        {
+            case null:
+                return "NULL";
+            case bool b:
+                return b ? "true" : "false";
+            case string s:
+                return "'" + s.Replace("'", "''") + "'";
+            case int or long or short or byte or sbyte or ushort or uint or ulong or float or double or decimal:
+                return ((IFormattable)value).ToString(null, System.Globalization.CultureInfo.InvariantCulture);
+        }
 
-    static string PartiQlLiteral(object? value) => value switch
-    {
-        null => "NULL",
-        bool b => b ? "true" : "false",
-        string s => "'" + s.Replace("'", "''") + "'",
-        Guid g => "'" + g + "'",
-        IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
-        _ => "'" + value + "'"
-    };
+        // Anything else is rendered the way the document write stored it (dates as ISO text, enums per the store's
+        // enum handling) and quoted when that is a string — an unquoted date is a PartiQL syntax error.
+        var node = Shiny.DocumentDb.Internal.JsonUpdateApplier.ToNode(value, this.jsonOptions);
+        return node is JsonValue v && v.GetValueKind() == JsonValueKind.String
+            ? "'" + v.GetValue<string>().Replace("'", "''") + "'"
+            : node?.ToJsonString() ?? "NULL";
+    }
 
     [UnconditionalSuppressMessage("Trimming", "IL2075",
         Justification = "Reflection over an anonymous-type parameter bag. DAM cannot be applied to an object "
@@ -910,6 +951,8 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
 
         var count = await this.DeleteKeysAsync(partitionKey, keys, cancellationToken).ConfigureAwait(false);
         await this.ReleaseReservationsAsync(typeName, partitionKey, deleted, typeInfo, cancellationToken).ConfigureAwait(false);
+        foreach (var key in keys)
+            await this.DeleteBlobsAsync<T>(key, typeName, cancellationToken).ConfigureAwait(false);
         await this.RunAfterBulkAsync(bulkCtx, count, cancellationToken).ConfigureAwait(false);
         if (count > 0)
             this.PublishChange<T>(DocumentChangeType.Cleared, "", null);
@@ -973,6 +1016,18 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         var partitionKey = this.ResolvePartitionKey<T>();
         await this.EnsureTableAsync(cancellationToken).ConfigureAwait(false);
 
+        if (!this.IsBatchRemoveFastEligible<T>())
+        {
+            // Filters, interceptors and blob sidecars all live in the single-document Remove.
+            var removed = 0;
+            foreach (var id in ids)
+            {
+                if (await this.Remove<T>(id, cancellationToken).ConfigureAwait(false))
+                    removed++;
+            }
+            return removed;
+        }
+
         var existing = new List<string>();
         var items = new List<Dictionary<string, AttributeValue>>();
         foreach (var id in ids)
@@ -987,8 +1042,17 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         }
         var count = await this.DeleteKeysAsync(partitionKey, existing, cancellationToken).ConfigureAwait(false);
         await this.ReleaseReservationsAsync<T>(this.ResolveTypeName<T>(), partitionKey, items, null, cancellationToken).ConfigureAwait(false);
+        foreach (var sk in existing)
+            this.PublishChange<T>(DocumentChangeType.Removed, sk, null);
         return count;
     }
+
+    // The native batch delete is only equivalent to Remove for a plain type: no global query filters to honour, no
+    // per-document interceptor to run (or a suppression scope silencing them), and no blob sidecar to cascade.
+    bool IsBatchRemoveFastEligible<T>() where T : class
+        => this.options.ResolveQueryFilters(typeof(T)).Count == 0
+        && this.options.ResolveBlobMappings(typeof(T)).Count == 0
+        && (!this.HasPerDocInterceptors || DocumentOperationScope.Suppressed);
 
     /// <inheritdoc />
 
@@ -1041,7 +1105,7 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
     {
         var byPath = this.ResolveIndexed(typeof(T)).ToDictionary(m => m.ClrPath, m => m);
         var clauses = DynamoDbPromoted.ExtractClauses(predicates, byPath);
-        return DynamoDbPromoted.ToFilterExpression(clauses);
+        return DynamoDbPromoted.ToFilterExpression(clauses, this.jsonOptions);
     }
 
     IAsyncEnumerable<Dictionary<string, AttributeValue>> QueryPartitionAsync(string partitionKey, CancellationToken ct = default)
@@ -1096,6 +1160,8 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
         }
         var count = await this.DeleteKeysAsync(partitionKey, toDelete, ct).ConfigureAwait(false);
         await this.ReleaseReservationsAsync(this.ResolveTypeName<T>(), partitionKey, deleted, typeInfo, ct).ConfigureAwait(false);
+        foreach (var sk in toDelete)
+            await this.DeleteBlobsAsync<T>(sk, this.ResolveTypeName<T>(), ct).ConfigureAwait(false);
         return count;
     }
 
@@ -1114,21 +1180,18 @@ public partial class DynamoDbDocumentStore : DocumentProviderBase, IDocumentStor
                 matched.Add(item);
         }
 
-        var now = DynamoDbDocument.FormatTimestamp(DateTimeOffset.UtcNow);
+        // Each write is guarded on the item as scanned; if it changed meanwhile it is re-read and the predicate
+        // re-checked, so a concurrent write is neither overwritten nor updated after it stopped matching.
+        var updated = 0;
         foreach (var existing in matched)
         {
-            var node = JsonNode.Parse(DynamoDbDocument.GetData(existing))!.AsObject();
-            Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
             var sk = existing[DynamoDbDocument.Sk].S;
-            var json = GuardBodySize(node.ToJsonString(), typeName, sk);
-            var updated = this.BuildItem(typeof(T), partitionKey, sk, json,
-                DynamoDbDocument.GetCreatedAt(existing), now, NullableVersion(existing));
-            await this.PutDocumentAsync(updated, typeName, partitionKey, sk, null,
-                this.UniqueEntries(typeName, DynamoDbDocument.GetData(existing), typeInfo, null),
-                this.UniqueEntries(typeName, json, typeInfo, null),
-                typeInfo, ct).ConfigureAwait(false);
+            if (await this.MutateStoredAsync(typeName, partitionKey, sk, existing, predicate,
+                    node => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions),
+                    typeInfo, ct).ConfigureAwait(false))
+                updated++;
         }
-        return matched.Count;
+        return updated;
     }
 
     internal DynamoDbDocumentStoreOptions Options => this.options;

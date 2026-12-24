@@ -233,6 +233,13 @@ static class DocumentEndpointHandlers<T> where T : class
             ? JsonSerializer.Serialize(document)
             : JsonSerializer.Serialize(document, DocumentEncryption.PlaintextView(typeInfo));
 
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The reflection fallback only runs when no JsonTypeInfo is known — the same fallback Serialize and ReadBody take.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("AOT", "IL3050", Justification = "The reflection fallback only runs when no JsonTypeInfo is known — the same fallback Serialize and ReadBody take.")]
+    static T? Deserialize(JsonObject json, JsonTypeInfo<T>? typeInfo)
+        => typeInfo is null
+            ? json.Deserialize<T>()
+            : json.Deserialize(DocumentEncryption.PlaintextView(typeInfo));
+
     // ── Reads ───────────────────────────────────────────────────────────
 
     static async Task<IResult> List(HttpContext http, DocumentEndpointOptions<T> options)
@@ -334,8 +341,18 @@ static class DocumentEndpointHandlers<T> where T : class
         {
             await store.Insert(document, typeInfo, http.RequestAborted).ConfigureAwait(false);
         }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("duplicate", StringComparison.OrdinalIgnoreCase))
+        catch (UniqueConstraintException ex)
         {
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status409Conflict);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // A taken id has no exception type of its own (every provider throws a plain InvalidOperationException),
+            // so it is identified by state rather than by message text: the insert failed and a document with this
+            // id is there now. Anything else is a genuine server error and keeps propagating.
+            if (!await IdIsTaken(store, options, typeInfo, document, http.RequestAborted).ConfigureAwait(false))
+                throw;
+
             return Results.Problem(ex.Message, statusCode: StatusCodes.Status409Conflict);
         }
 
@@ -352,6 +369,12 @@ static class DocumentEndpointHandlers<T> where T : class
 
         var ifMatch = IfMatch(http, options);
         var incoming = await ReadBody(http, typeInfo).ConfigureAwait(false);
+
+        // The route names the document being replaced, and the scope is checked against the document at that id.
+        // The body's id therefore cannot be allowed to point the write anywhere else: an absent id is taken from
+        // the route, and a different one is refused.
+        BindRouteId(store, http, typeInfo, incoming, id);
+
         if (!scope.Contains(incoming))
             return Results.Problem(
                 "The document falls outside the scope this endpoint enforces and was not saved.",
@@ -407,19 +430,29 @@ static class DocumentEndpointHandlers<T> where T : class
         // The write still goes through the type-keyed JSON collection, so it rides the full pipeline (tenancy,
         // temporal history, versioning/CAS, sidecars, interceptors).
         var merged = JsonNode.Parse(Serialize(existing, typeInfo))!.AsObject();
-        MergePatch.Apply(merged, patch);
-
         var collection = store.Collection(typeof(T));
-        merged[collection.IdProperty] ??= id;
-        await collection.Update(merged, patch: false, http.RequestAborted).ConfigureAwait(false);
 
-        var saved = await store.Get(id, typeInfo, http.RequestAborted).ConfigureAwait(false);
-        if (saved is null || !scope.Contains(saved))
+        // The id is the route's, never the patch's: the scope was checked against the document at this id, so a
+        // patch body that names another id must not redirect the write. The stored id node is reused so its JSON
+        // type (string, number) is exactly what the document already carries.
+        var storedId = merged[collection.IdProperty]?.DeepClone();
+        MergePatch.Apply(merged, patch);
+        merged[collection.IdProperty] = storedId ?? JsonValue.Create(id);
+
+        // The scope is enforced on the result BEFORE anything is written — a patch that would move the document
+        // out of scope is refused, not committed and then reported.
+        var candidate = Deserialize(merged, typeInfo);
+        if (candidate is null || !scope.Contains(candidate))
             return Results.Problem(
                 "The patch would move the document outside the scope this endpoint enforces.",
                 statusCode: StatusCodes.Status400BadRequest);
 
-        SetETag(http, store, saved);
+        await collection.Update(merged, patch: false, http.RequestAborted).ConfigureAwait(false);
+
+        var saved = await store.Get(id, typeInfo, http.RequestAborted).ConfigureAwait(false);
+        if (saved != null)
+            SetETag(http, store, saved);
+
         return Results.NoContent();
     }
 
@@ -460,8 +493,15 @@ static class DocumentEndpointHandlers<T> where T : class
             // values are captured here, never the services they came from.
             scope = await Scope(http, options).ConfigureAwait(false);
 
-            if (request.Filter != null && typeInfo != null)
+            if (request.Filter != null)
             {
+                // The stream filters in memory, which needs the type's JSON contract to resolve field names.
+                // Without one the filter cannot be honored — refusing it beats silently streaming everything.
+                if (typeInfo is null)
+                    throw new BadRequestException(
+                        $"'filter' is not available on this stream: no JsonTypeInfo is known for '{typeof(T).Name}'. " +
+                        "Set DocumentEndpointOptions.TypeInfo (or register the type's JSON context with the store).");
+
                 var predicate = DocumentFilter.Parse(request.Filter, typeInfo);
                 filter = DocumentPredicate.Compile(predicate);
             }
@@ -478,8 +518,13 @@ static class DocumentEndpointHandlers<T> where T : class
         http.Response.Headers["X-Accel-Buffering"] = "no";
         await http.Response.Body.FlushAsync(http.RequestAborted).ConfigureAwait(false);
 
+        // The heartbeat timer and the event loop both write to the one response body. Interleaved writes would
+        // corrupt the SSE framing (a keep-alive comment landing in the middle of an event), so every write takes
+        // this gate.
+        using var writeGate = new SemaphoreSlim(1, 1);
+
         await using var heartbeat = new Timer(
-            _ => _ = WriteHeartbeat(http),
+            _ => _ = WriteHeartbeat(http, writeGate),
             null,
             options.StreamHeartbeat,
             options.StreamHeartbeat);
@@ -494,29 +539,44 @@ static class DocumentEndpointHandlers<T> where T : class
                 // it; those events are dropped rather than leaked past a scope that cannot be checked.
                 var visible = document != null && scope.Contains(document) && (filter is null || filter(document));
                 if (visible)
-                    await WriteEvent(http, change, typeInfo).ConfigureAwait(false);
+                    await WriteEvent(http, writeGate, change, typeInfo).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
         {
             // The client went away. The enumeration's disposal releases the store subscription.
         }
+        finally
+        {
+            // Stop the timer and let any in-flight heartbeat finish before the gate is disposed.
+            await heartbeat.DisposeAsync().ConfigureAwait(false);
+            await writeGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            writeGate.Release();
+        }
     }
 
-    static async Task WriteHeartbeat(HttpContext http)
+    static async Task WriteHeartbeat(HttpContext http, SemaphoreSlim writeGate)
     {
         try
         {
-            await http.Response.WriteAsync(": keep-alive\n\n", http.RequestAborted).ConfigureAwait(false);
-            await http.Response.Body.FlushAsync(http.RequestAborted).ConfigureAwait(false);
+            await writeGate.WaitAsync(http.RequestAborted).ConfigureAwait(false);
+            try
+            {
+                await http.Response.WriteAsync(": keep-alive\n\n", http.RequestAborted).ConfigureAwait(false);
+                await http.Response.Body.FlushAsync(http.RequestAborted).ConfigureAwait(false);
+            }
+            finally
+            {
+                writeGate.Release();
+            }
         }
         catch
         {
-            // The connection is gone; the enumeration below notices on its own.
+            // The connection is gone (or the stream already ended); the enumeration notices on its own.
         }
     }
 
-    static async Task WriteEvent(HttpContext http, DocumentChange<T> change, JsonTypeInfo<T>? typeInfo)
+    static async Task WriteEvent(HttpContext http, SemaphoreSlim writeGate, DocumentChange<T> change, JsonTypeInfo<T>? typeInfo)
     {
         var name = change.ChangeType switch
         {
@@ -532,8 +592,18 @@ static class DocumentEndpointHandlers<T> where T : class
             ["document"] = change.Document is null ? null : JsonNode.Parse(Serialize(change.Document, typeInfo))
         };
 
-        await http.Response.WriteAsync($"event: {name}\ndata: {payload.ToJsonString()}\n\n", http.RequestAborted).ConfigureAwait(false);
-        await http.Response.Body.FlushAsync(http.RequestAborted).ConfigureAwait(false);
+        var frame = $"event: {name}\ndata: {payload.ToJsonString()}\n\n";
+
+        await writeGate.WaitAsync(http.RequestAborted).ConfigureAwait(false);
+        try
+        {
+            await http.Response.WriteAsync(frame, http.RequestAborted).ConfigureAwait(false);
+            await http.Response.Body.FlushAsync(http.RequestAborted).ConfigureAwait(false);
+        }
+        finally
+        {
+            writeGate.Release();
+        }
     }
 
     // ── ETag / concurrency ──────────────────────────────────────────────
@@ -578,13 +648,71 @@ static class DocumentEndpointHandlers<T> where T : class
         return document ?? throw new BadRequestException("A request body is required.");
     }
 
+    /// <summary>
+    /// The id accessor the store itself uses for <typeparamref name="T"/>: the mapped id property name and any
+    /// registered id-type converter are honored rather than guessed at.
+    /// </summary>
+    static IdAccessor<T> Ids(IDocumentStore store, HttpContext http, JsonTypeInfo<T>? typeInfo)
+    {
+        var mappings = store.GetMappings()
+            ?? http.RequestServices.GetService<DocumentStoreOptions>()?.Mappings;
+
+        return IdAccessor<T>.Create(typeInfo, mappings?.ResolveIdPropertyName(typeof(T)), mappings?.IdConverters);
+    }
+
+    /// <summary>
+    /// Pins <paramref name="document"/> to the route's id: a default (absent) body id is set from the route, and a
+    /// body id that names a different document is a <c>400</c>. Comparison is on the storage form, so a Guid
+    /// written as <c>D</c> in one place and <c>N</c> in the other still matches.
+    /// </summary>
+    static void BindRouteId(IDocumentStore store, HttpContext http, JsonTypeInfo<T>? typeInfo, T document, string routeId)
+    {
+        var ids = Ids(store, http, typeInfo);
+        var bodyId = ids.IsDefaultId(document) ? null : ids.GetIdAsString(document);
+
+        try
+        {
+            ids.SetId(document, routeId);
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException or ArgumentException)
+        {
+            throw new BadRequestException($"'{routeId}' is not a valid {typeof(T).Name} id.");
+        }
+
+        var canonicalRouteId = ids.GetIdAsString(document);
+        if (bodyId != null && bodyId != canonicalRouteId)
+            throw new BadRequestException(
+                $"The body's id '{bodyId}' does not match the route's id '{routeId}'. A PUT replaces the document " +
+                "the route names; it cannot move or retarget it.");
+    }
+
+    // A failed insert is a conflict only when the id it tried to take is occupied. A document with no usable id
+    // (the store would have generated one) cannot have collided on it.
+    static async Task<bool> IdIsTaken(
+        IDocumentStore store,
+        DocumentEndpointOptions<T> options,
+        JsonTypeInfo<T>? typeInfo,
+        T document,
+        CancellationToken ct)
+    {
+        var id = DocumentId(store, options, document);
+        if (string.IsNullOrEmpty(id))
+            return false;
+
+        var current = await store.Get(id, typeInfo, ct).ConfigureAwait(false);
+        return current != null;
+    }
+
     // The Location header needs whatever id the store just assigned — read back through the same accessor the
     // store uses, so a mapped/renamed id property is honored rather than guessed at.
     static string? DocumentId(IDocumentStore store, DocumentEndpointOptions<T> options, T document)
     {
         try
         {
-            return IdAccessor<T>.Create(TypeInfo(store, options)).GetIdAsString(document);
+            var mappings = store.GetMappings();
+            return IdAccessor<T>
+                .Create(TypeInfo(store, options), mappings?.ResolveIdPropertyName(typeof(T)), mappings?.IdConverters)
+                .GetIdAsString(document);
         }
         catch
         {

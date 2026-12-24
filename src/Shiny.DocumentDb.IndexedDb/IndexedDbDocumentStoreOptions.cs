@@ -16,7 +16,9 @@ public class IndexedDbDocumentStoreOptions : IDocumentStoreOptions
     public required string DatabaseName { get; set; }
 
     /// <summary>
-    /// The IndexedDB database version. Increment when adding new object stores.
+    /// The minimum IndexedDB database version to open. Object stores a mapping needs that the database lacks are
+    /// created automatically (the database is reopened one version up), so this no longer has to be bumped when a
+    /// store mapping is added.
     /// </summary>
     public int Version { get; set; } = 1;
 

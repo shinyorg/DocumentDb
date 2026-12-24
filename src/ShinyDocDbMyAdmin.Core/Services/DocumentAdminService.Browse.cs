@@ -105,13 +105,8 @@ public sealed partial class DocumentAdminService
 
     static void ApplyFilters(WhereBuilder where, IDatabaseProvider provider, BrowseQuery query)
     {
-        foreach (var filter in query.Filters)
-        {
-            if (string.IsNullOrWhiteSpace(filter.Path))
-                continue;
-
+        foreach (var filter in query.Filters.Where(f => !string.IsNullOrWhiteSpace(f.Path)))
             AppendFilter(where, provider, filter);
-        }
 
         if (!string.IsNullOrWhiteSpace(query.Search) && query.SearchPaths.Count > 0)
         {
@@ -130,6 +125,8 @@ public sealed partial class DocumentAdminService
     static void AppendFilter(WhereBuilder where, IDatabaseProvider provider, BrowseFilter filter)
     {
         var isEnvelope = IsEnvelopeColumn(filter.Path);
+        // Validates the path too, before any of the branches below hand it to the provider's
+        // JsonNullCheck / JsonExtractNumeric, which splice it into SQL just as JsonExtract does.
         var text = ColumnExpression(provider, filter.Path);
 
         switch (filter.Operator)
@@ -197,8 +194,12 @@ public sealed partial class DocumentAdminService
     }
 
     /// <summary>Resolves a filter/sort path to SQL: an envelope column, or a JSON extract from <c>Data</c>.</summary>
+    /// <exception cref="ArgumentException">
+    /// The path is not a plain dotted path (see <see cref="JsonPathGuard"/>) - the provider interpolates it
+    /// into SQL, so anything else is refused rather than escaped.
+    /// </exception>
     public static string ColumnExpression(IDatabaseProvider provider, string path)
-        => IsEnvelopeColumn(path) ? path : provider.JsonExtract("Data", path);
+        => IsEnvelopeColumn(path) ? path : provider.JsonExtract("Data", JsonPathGuard.Require(path));
 
     /// <summary>Accumulates AND-ed predicates and their parameters for one statement.</summary>
     sealed class WhereBuilder(IDatabaseProvider provider)

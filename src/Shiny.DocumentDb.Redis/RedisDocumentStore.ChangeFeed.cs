@@ -35,7 +35,7 @@ public partial class RedisDocumentStore : IChangeFeedDocumentStore
         }
 
         var sub = this.mux.GetSubscriber();
-        var channel = RedisChannel.Pattern($"__keyspace@{dbNum}__:{this.keyPrefix}doc:{typeName}:*");
+        var channel = RedisChannel.Pattern($"__keyspace@{dbNum}__:{this.DocScanPattern(typeName)}");
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         void Handler(RedisChannel chan, RedisValue message)

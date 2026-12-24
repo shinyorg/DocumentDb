@@ -48,7 +48,8 @@ public static class AspireDocumentDbOrleansSiloExtensions
     /// Backs the selected Orleans system stores with the keyed Shiny.DocumentDb store named
     /// <paramref name="storeName"/>. Call <c>builder.AddDocumentStore(storeName)</c> (from
     /// <c>Shiny.DocumentDb.Aspire.Client</c>) on the host builder first — this wires each provider's
-    /// <c>StoreFactory</c> to resolve that keyed store.
+    /// <c>StoreFactory</c> to resolve that keyed store, and contributes the version (compare-and-swap) mappings
+    /// of the Orleans system documents to it (see <see cref="OrleansSystemDocuments"/>).
     /// </summary>
     /// <param name="features">
     /// Which stores to back. Defaults to the four persistence stores;
@@ -72,6 +73,12 @@ public static class AspireDocumentDbOrleansSiloExtensions
     {
         ArgumentNullException.ThrowIfNull(silo);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeName);
+
+        // The keyed store is the app's, built by Shiny.DocumentDb.Aspire.Client — which applies named options
+        // for its name. That is how the version mappings Orleans' CAS depends on reach a store this method did
+        // not build. (A keyed store registered some other way does not see them, and the providers then refuse
+        // it at startup rather than run without compare-and-swap.)
+        silo.Services.Configure<DocumentStoreOptions>(storeName, OrleansSystemDocuments.Configure);
 
         Func<IServiceProvider, IDocumentStore> factory =
             sp => sp.GetRequiredKeyedService<IDocumentStore>(storeName);

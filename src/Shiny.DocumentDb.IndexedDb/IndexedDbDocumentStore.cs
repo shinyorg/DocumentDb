@@ -209,15 +209,23 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         document = write.Doc;
         var storeName = this.ResolveStoreName<T>();
 
-        var id = this.ResolveInsertId(write, accessor => accessor.GetIdAsString(document));
+        await this.EnsureModuleAsync();
+
+        // A default id is generated exactly as BatchInsert does: Guid / custom ids fresh, int / long ids as max + 1
+        // over the type's stored documents.
+        var id = await this.ResolveInsertIdAsync(write, async accessor =>
+        {
+            var existing = accessor.Kind is IdKind.Int or IdKind.Long
+                ? DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, storeName, typeName))
+                : null;
+            return this.GenerateId(accessor, typeName, existing);
+        }).ConfigureAwait(false);
 
         versionMapping?.SetVersion(document, 1);
         var json = this.SerializeBody(document, typeInfo);
         var now = DateTimeOffset.UtcNow;
         var stamp = ToRecordTimestamp(now);
         var compositeKey = $"{typeName}:{id}";
-
-        await this.EnsureModuleAsync();
 
         var record = new DocumentRecord
         {
@@ -237,7 +245,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         else
         {
             // Atomic get-check-put in one transaction — a concurrent insert on the same key can't also slip through.
-            var outcome = await IndexedDbJsInterop.InsertIfAbsent(storeName, SerializeRecord(record));
+            var outcome = await IndexedDbJsInterop.InsertIfAbsent(this.options.DatabaseName, storeName, SerializeRecord(record));
             if (outcome == "exists")
                 throw new InvalidOperationException(
                     $"A document of type '{typeName}' with Id '{id}' already exists.");
@@ -291,7 +299,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
                 {
                     if (nextInt < 0)
                     {
-                        existingDocs ??= DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(storeName, typeName));
+                        existingDocs ??= DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, storeName, typeName));
                         var seed = this.GenerateId(accessor, typeName, existingDocs);
                         nextInt = long.Parse(seed, CultureInfo.InvariantCulture);
                     }
@@ -332,7 +340,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         if (this.HasUniqueIndexes<T>())
             await this.WriteUniqueAsync<T>(storeName, typeName, records.Select(r => this.UniqueOp(typeName, r.Key, null, r, typeInfo)).ToArray());
         else
-            await IndexedDbJsInterop.BatchPut(storeName, SerializeRecords(records.ToArray()));
+            await IndexedDbJsInterop.BatchPut(this.options.DatabaseName, storeName, SerializeRecords(records.ToArray()));
         for (var i = 0; i < records.Count; i++)
         {
             this.StampWritten(docList[i], typeInfo, now, inserted: true);
@@ -367,7 +375,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         // concurrency token). The authoritative existence + version check happens atomically below.
         if (this.options.ResolveQueryFilters(typeof(T)).Count > 0)
         {
-            var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+            var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
             var existingDoc = existingJson == null
                 ? null
                 : this.Materialize(JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!, typeInfo);
@@ -401,7 +409,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         {
             // The reservation-checked write compares the whole stored body, so existence and the version are checked
             // here against that body and the write fails as stale if it changed in between.
-            var storedJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+            var storedJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
             var stored = storedJson == null ? null : JsonSerializer.Deserialize(storedJson, IndexedDbInteropJsonContext.Default.DocumentRecord);
             var storedVersion = stored != null && checkVersion ? JsonNode.Parse(stored.Data)?[versionMapping!.JsonPath]?.GetValue<int>() ?? 0 : expectedVersion;
             if (stored == null || storedVersion != expectedVersion)
@@ -426,7 +434,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         }
         else
         {
-            var outcome = await IndexedDbJsInterop.UpdateIfVersionMatches(
+            var outcome = await IndexedDbJsInterop.UpdateIfVersionMatches(this.options.DatabaseName,
                 storeName, SerializeRecord(record), checkVersion, expectedVersion, versionMapping?.JsonPath ?? "");
 
             if (outcome == "missing")
@@ -472,65 +480,79 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         var compositeKey = $"{typeName}:{id}";
 
         await this.EnsureModuleAsync();
-        var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
-        var now = DateTimeOffset.UtcNow;
-        var stamp = ToRecordTimestamp(now);
 
-        DocumentRecord record;
-        if (existingJson == null)
+        // Read-merge-write as a compare-and-set: the write commits only while the stored body still equals the one
+        // the merge was computed from (null: the document must still be absent), so a concurrent write — including a
+        // concurrent first insert of the same id — makes this attempt stale and the merge is redone on the new body.
+        var callerVersion = versionMapping?.GetVersion(patch) ?? 0;
+        for (var attempt = 0; ; attempt++)
         {
-            versionMapping?.SetVersion(patch, 1);
-            var patchJson = this.SerializeBody(patch, typeInfo);
-            patchJson = StripNullProperties(patchJson);
+            versionMapping?.SetVersion(patch, callerVersion);
+            var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
+            var existing = existingJson == null ? null : JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!;
+            var now = DateTimeOffset.UtcNow;
+            var stamp = ToRecordTimestamp(now);
 
-            record = new DocumentRecord
+            DocumentRecord record;
+            if (existing == null)
             {
-                Key = compositeKey,
-                Id = id,
-                TypeName = typeName,
-                Data = patchJson,
-                CreatedAt = stamp,
-                UpdatedAt = stamp
-            };
-            this.Log($"IndexedDB UPSERT (insert) {storeName} Id={id}");
-        }
-        else
-        {
-            var existing = JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!;
+                versionMapping?.SetVersion(patch, 1);
+                record = new DocumentRecord
+                {
+                    Key = compositeKey,
+                    Id = id,
+                    TypeName = typeName,
+                    Data = StripNullProperties(this.SerializeBody(patch, typeInfo)),
+                    CreatedAt = stamp,
+                    UpdatedAt = stamp
+                };
+                this.Log($"IndexedDB UPSERT (insert) {storeName} Id={id}");
+            }
+            else
+            {
+                if (versionMapping != null)
+                {
+                    var storedNode = JsonNode.Parse(existing.Data)!.AsObject();
+                    var storedVersion = storedNode[versionMapping.JsonPath]?.GetValue<int>() ?? 0;
+                    if (callerVersion > 0 && storedVersion != callerVersion)
+                        throw new ConcurrencyException(typeName, id, callerVersion, storedVersion);
+                    versionMapping.SetVersion(patch, storedVersion + 1);
+                }
 
-            if (versionMapping != null)
-            {
-                var expectedVersion = versionMapping.GetVersion(patch);
-                var storedNode = JsonNode.Parse(existing.Data)!.AsObject();
-                var storedVersion = storedNode[versionMapping.JsonPath]?.GetValue<int>() ?? 0;
-                if (expectedVersion > 0 && storedVersion != expectedVersion)
-                    throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
-                versionMapping.SetVersion(patch, storedVersion + 1);
+                var patchJson = StripNullProperties(this.SerializeBody(patch, typeInfo));
+                record = new DocumentRecord
+                {
+                    Key = compositeKey,
+                    Id = id,
+                    TypeName = typeName,
+                    Data = MergeJson(existing.Data, patchJson),
+                    CreatedAt = existing.CreatedAt,
+                    UpdatedAt = stamp
+                };
+                this.Log($"IndexedDB UPSERT (merge) {storeName} Id={id}");
             }
 
-            var patchJson = this.SerializeBody(patch, typeInfo);
-            patchJson = StripNullProperties(patchJson);
-
-            var merged = MergeJson(existing.Data, patchJson);
-            record = new DocumentRecord
+            var written = await this.TryWriteUniqueAsync<T>(storeName, typeName, [this.UniqueOp(typeName, compositeKey, existing?.Data, record, typeInfo)]);
+            if (written)
             {
-                Key = compositeKey,
-                Id = id,
-                TypeName = typeName,
-                Data = merged,
-                CreatedAt = existing.CreatedAt,
-                UpdatedAt = stamp
-            };
-            this.Log($"IndexedDB UPSERT (merge) {storeName} Id={id}");
-        }
+                await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Updated, record.Data);
+                // The branch taken is known here — CreatedAt is stamped only when this created the row.
+                this.StampWritten(patch, typeInfo, now, inserted: existing == null);
+                await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(patch), cancellationToken).ConfigureAwait(false);
+                return;
+            }
 
-        var storedData = existingJson == null ? null : JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!.Data;
-        await this.PutRecordAsync(storeName, typeName, storedData, record, typeInfo);
-        await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Updated, record.Data);
-        // The branch taken is known here — CreatedAt is stamped only when this created the row.
-        this.StampWritten(patch, typeInfo, now, inserted: existingJson == null);
-        await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(patch), cancellationToken).ConfigureAwait(false);
+            if (attempt >= UpsertMaxAttempts)
+            {
+                versionMapping?.SetVersion(patch, callerVersion);
+                throw new InvalidOperationException(
+                    $"Document '{id}' of type '{typeName}' kept changing while it was being upserted. Retry the write.");
+            }
+        }
     }
+
+    // Upper bound on read-merge-write retries when concurrent writers keep invalidating the merge base.
+    const int UpsertMaxAttempts = 16;
 
     public Task<bool> SetProperty<T>(object id, Expression<Func<T, object>> property, object? value, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("set_property", typeof(T).Name, () => this.SetPropertyImpl(id, property, value, jsonTypeInfo, cancellationToken), r => r ? 1 : 0);
@@ -547,11 +569,14 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         var compositeKey = $"{typeName}:{resolvedId}";
 
         await this.EnsureModuleAsync();
-        var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+        var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
         if (existingJson == null)
             return false;
 
         var existing = JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!;
+        if (!this.StoredPassesGlobalFilters(existing, typeInfo))
+            return false;
+
         var node = JsonNode.Parse(existing.Data)!.AsObject();
         Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
 
@@ -580,11 +605,14 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         var compositeKey = $"{typeName}:{resolvedId}";
 
         await this.EnsureModuleAsync();
-        var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+        var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
         if (existingJson == null)
             return false;
 
         var existing = JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!;
+        if (!this.StoredPassesGlobalFilters(existing, typeInfo))
+            return false;
+
         var node = JsonNode.Parse(existing.Data)!.AsObject();
         RemoveNestedProperty(node, jsonPath);
 
@@ -613,7 +641,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
 
         await this.EnsureModuleAsync();
         this.Log($"IndexedDB GET {storeName} Id={resolvedId}");
-        var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+        var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
         if (existingJson == null)
             return null;
 
@@ -638,7 +666,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         var compositeKey = $"{typeName}:{resolvedId}";
 
         await this.EnsureModuleAsync();
-        var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+        var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
         if (existingJson == null)
             return null;
 
@@ -669,7 +697,12 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
 
         await this.EnsureModuleAsync();
         this.Log($"IndexedDB COUNT {storeName}");
-        return await IndexedDbJsInterop.CountByTypeName(storeName, typeName);
+        if (this.options.ResolveQueryFilters(typeof(T)).Count == 0)
+            return await IndexedDbJsInterop.CountByTypeName(this.options.DatabaseName, storeName, typeName);
+
+        // Global query filters inspect the body, so the documents are loaded and counted in memory.
+        var docs = await this.LoadDocumentsAsync(typeName, this.FindTypeInfo<T>(null));
+        return docs.Count(d => this.PassesGlobalFilters(d));
     }
 
     public Task<bool> Remove<T>(object id, CancellationToken cancellationToken = default) where T : class
@@ -690,7 +723,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
 
         if (this.options.ResolveQueryFilters(typeof(T)).Count > 0)
         {
-            var existingJson = await IndexedDbJsInterop.Get(storeName, compositeKey);
+            var existingJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, compositeKey);
             if (existingJson == null)
                 return false;
             var record = JsonSerializer.Deserialize(existingJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!;
@@ -728,8 +761,8 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         if (this.options.ResolveQueryFilters(typeof(T)).Count == 0)
         {
             deleted = this.HasUniqueIndexes<T>()
-                ? await IndexedDbJsInterop.ClearByTypeNames(storeName, [typeName, ReservationTypeName(typeName)])
-                : await IndexedDbJsInterop.ClearByTypeName(storeName, typeName);
+                ? await IndexedDbJsInterop.ClearByTypeNames(this.options.DatabaseName, storeName, [typeName, ReservationTypeName(typeName)])
+                : await IndexedDbJsInterop.ClearByTypeName(this.options.DatabaseName, storeName, typeName);
         }
         else
         {
@@ -769,7 +802,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
     {
         var storeName = this.options.ResolveStoreName(typeName);
         await this.EnsureModuleAsync();
-        var records = DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(storeName, typeName));
+        var records = DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, storeName, typeName));
 
         var results = new List<T>();
         foreach (var record in records)
@@ -824,7 +857,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
     {
         var storeName = this.options.ResolveStoreName(typeName);
         await this.EnsureModuleAsync();
-        var records = DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(storeName, typeName));
+        var records = DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, storeName, typeName));
 
         var matched = new List<DocumentRecord>();
         foreach (var record in records)
@@ -837,7 +870,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         if (matched.Count > 0 && this.HasUniqueIndexes<T>())
             await this.WriteUniqueAsync<T>(storeName, typeName, matched.Select(r => this.UniqueOp(typeName, r.Key, r.Data, null, typeInfo)).ToArray());
         else if (matched.Count > 0)
-            await IndexedDbJsInterop.BatchDelete(storeName, matched.Select(r => r.Key).ToArray());
+            await IndexedDbJsInterop.BatchDelete(this.options.DatabaseName, storeName, matched.Select(r => r.Key).ToArray());
 
         return matched.Count;
     }
@@ -853,7 +886,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
     {
         var storeName = this.options.ResolveStoreName(typeName);
         await this.EnsureModuleAsync();
-        var records = DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(storeName, typeName));
+        var records = DeserializeRecords(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, storeName, typeName));
 
         var updatedRecords = new List<DocumentRecord>();
         var storedData = new List<string>();
@@ -876,7 +909,7 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
         if (updatedRecords.Count > 0 && this.HasUniqueIndexes<T>())
             await this.WriteUniqueAsync<T>(storeName, typeName, updatedRecords.Select((r, i) => this.UniqueOp(typeName, r.Key, storedData[i], r, typeInfo)).ToArray());
         else if (updatedRecords.Count > 0)
-            await IndexedDbJsInterop.BatchPut(storeName, SerializeRecords(updatedRecords.ToArray()));
+            await IndexedDbJsInterop.BatchPut(this.options.DatabaseName, storeName, SerializeRecords(updatedRecords.ToArray()));
 
         return updatedRecords.Count;
     }
@@ -903,6 +936,14 @@ public partial class IndexedDbDocumentStore : DocumentProviderBase, IDocumentSto
     internal InterceptorPipeline InterceptorPipeline => this.options.Interceptors;
 
     internal IndexedDbDocumentStoreOptions Options => this.options;
+
+    bool StoredPassesGlobalFilters<T>(DocumentRecord record, JsonTypeInfo<T>? typeInfo) where T : class
+    {
+        if (this.options.ResolveQueryFilters(typeof(T)).Count == 0)
+            return true;
+        var doc = this.Materialize(record, typeInfo);
+        return doc != null && this.PassesGlobalFilters(doc);
+    }
 
     bool PassesGlobalFilters<T>(T document) where T : class
     {

@@ -73,16 +73,33 @@ internal static class DynamoDbPromoted
         return new AttributeValue { S = v.ToJsonString() };
     }
 
-    public static AttributeValue ToAttributeValue(object value) => value switch
+    /// <summary>
+    /// A comparand as the attribute <see cref="ReadValue"/> would have promoted for it: the value is formatted the
+    /// way the document write formats it (dates as ISO text, enums per the store's enum handling, custom
+    /// converters honoured) and then typed exactly as <see cref="ReadValue"/> types a stored JSON scalar.
+    /// </summary>
+    public static AttributeValue ToAttributeValue(object value, JsonSerializerOptions jsonOptions) => value switch
     {
         bool b => new AttributeValue { BOOL = b },
         string s => new AttributeValue { S = s },
-        Guid g => new AttributeValue { S = g.ToString() },
-        int or long or short or byte => new AttributeValue { N = Convert.ToInt64(value).ToString(CultureInfo.InvariantCulture) },
+        int or long or short or byte or sbyte or ushort or uint => new AttributeValue { N = Convert.ToInt64(value).ToString(CultureInfo.InvariantCulture) },
         float or double or decimal => new AttributeValue { N = Convert.ToDecimal(value).ToString(CultureInfo.InvariantCulture) },
-        IFormattable f => new AttributeValue { S = f.ToString(null, CultureInfo.InvariantCulture) },
-        _ => new AttributeValue { S = value.ToString() ?? "" }
+        _ => FromJsonScalar(JsonUpdateApplier.ToNode(value, jsonOptions))
     };
+
+    static AttributeValue FromJsonScalar(JsonNode? node)
+    {
+        if (node is not JsonValue v)
+            return new AttributeValue { S = node?.ToJsonString() ?? "" };
+        return v.GetValueKind() switch
+        {
+            JsonValueKind.True => new AttributeValue { BOOL = true },
+            JsonValueKind.False => new AttributeValue { BOOL = false },
+            JsonValueKind.Number => new AttributeValue { N = v.ToJsonString() },
+            JsonValueKind.String => new AttributeValue { S = v.GetValue<string>() },
+            _ => new AttributeValue { S = v.ToJsonString() }
+        };
+    }
 
     public static List<PromotedClause> ExtractClauses<T>(
         IEnumerable<Expression<Func<T, bool>>> predicates,
@@ -103,7 +120,9 @@ internal static class DynamoDbPromoted
             return;
         }
 
-        if (body is BinaryExpression cmp && TryOp(cmp.NodeType, out var op))
+        // != is never pushed down: a document whose property is null has no promoted attribute at all, and a
+        // DynamoDB comparison against an absent attribute is false — so `<>` would drop documents the predicate keeps.
+        if (body is BinaryExpression cmp && cmp.NodeType != ExpressionType.NotEqual && TryOp(cmp.NodeType, out var op))
         {
             if (TryClause(cmp.Left, cmp.Right, op, param, byClrPath, out var c) ||
                 TryClause(cmp.Right, cmp.Left, Flip(op), param, byClrPath, out c))
@@ -125,6 +144,10 @@ internal static class DynamoDbPromoted
         }
         if (!TryEval(valueSide, out var value) || value == null)
             return false;
+        // An enum comparison compiles to Convert(x.Prop, int) == 1, so the comparand arrives as the underlying
+        // number. Turn it back into the enum so it renders the way the property is stored (number or name).
+        if (MemberEnumType(memberSide) is { } enumType && value is not Enum)
+            value = Enum.ToObject(enumType, value);
         if (envelope != null)
         {
             // The envelope holds ISO text, so the comparand is rendered the same way.
@@ -153,6 +176,14 @@ internal static class DynamoDbPromoted
             nameof(DocumentMetadata.UpdatedAt) => DynamoDbDocument.UpdatedAtAttr,
             _ => null
         };
+    }
+
+    static Type? MemberEnumType(Expression e)
+    {
+        if (e is UnaryExpression { NodeType: ExpressionType.Convert } u)
+            e = u.Operand;
+        var type = Nullable.GetUnderlyingType(e.Type) ?? e.Type;
+        return type.IsEnum ? type : null;
     }
 
     static string? MemberPath(Expression e, ParameterExpression param)
@@ -228,22 +259,28 @@ internal static class DynamoDbPromoted
     };
 
     /// <summary>Builds a DynamoDB <c>FilterExpression</c> for the clauses (null when none).</summary>
-    public static (string Expression, Dictionary<string, string> Names, Dictionary<string, AttributeValue> Values)? ToFilterExpression(IReadOnlyList<PromotedClause> clauses)
+    public static (string Expression, Dictionary<string, string> Names, Dictionary<string, AttributeValue> Values)? ToFilterExpression(IReadOnlyList<PromotedClause> clauses, JsonSerializerOptions jsonOptions)
     {
-        if (clauses.Count == 0)
+        // An enum stored by name compares alphabetically, not in declaration order — only its equality pushes down;
+        // a range over it stays with the client-side predicate.
+        var typed = clauses
+            .Select(c => (Clause: c, Value: ToAttributeValue(c.Value!, jsonOptions)))
+            .Where(t => !(t.Clause.Value is Enum && t.Value.S != null && t.Clause.Op != "="))
+            .ToList();
+        if (typed.Count == 0)
             return null;
 
         var sb = new StringBuilder();
         var names = new Dictionary<string, string>();
         var values = new Dictionary<string, AttributeValue>();
-        for (var i = 0; i < clauses.Count; i++)
+        for (var i = 0; i < typed.Count; i++)
         {
             if (i > 0) sb.Append(" AND ");
             var nk = $"#f{i}";
             var vk = $":f{i}";
-            names[nk] = clauses[i].Attribute;
-            values[vk] = ToAttributeValue(clauses[i].Value!);
-            sb.Append(nk).Append(' ').Append(clauses[i].Op).Append(' ').Append(vk);
+            names[nk] = typed[i].Clause.Attribute;
+            values[vk] = typed[i].Value;
+            sb.Append(nk).Append(' ').Append(typed[i].Clause.Op).Append(' ').Append(vk);
         }
         return (sb.ToString(), names, values);
     }

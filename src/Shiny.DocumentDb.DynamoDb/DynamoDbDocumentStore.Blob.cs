@@ -58,16 +58,32 @@ public partial class DynamoDbDocumentStore : IBlobDocumentStore
     async Task<List<string>> QueryBlobKeysAsync(string pk, CancellationToken ct)
     {
         var keys = new List<string>();
-        var resp = await this.client.QueryAsync(new QueryRequest
-        {
-            TableName = this.TableName,
-            KeyConditionExpression = "pk = :p",
-            ExpressionAttributeValues = new Dictionary<string, AttributeValue> { [":p"] = new() { S = pk } },
-            ProjectionExpression = "sk"
-        }, ct).ConfigureAwait(false);
-        foreach (var item in resp.Items)
+        foreach (var item in await this.QueryBlobPartitionAsync(pk, "sk", ct).ConfigureAwait(false))
             keys.Add(item["sk"].S);
         return keys;
+    }
+
+    // Every item of a blob partition. A Query page stops at 1 MB, and blob items are large, so follow
+    // LastEvaluatedKey until the partition is exhausted.
+    async Task<List<Dictionary<string, AttributeValue>>> QueryBlobPartitionAsync(string pk, string? projection, CancellationToken ct)
+    {
+        var items = new List<Dictionary<string, AttributeValue>>();
+        Dictionary<string, AttributeValue>? lastKey = null;
+        do
+        {
+            var resp = await this.client.QueryAsync(new QueryRequest
+            {
+                TableName = this.TableName,
+                KeyConditionExpression = "pk = :p",
+                ExpressionAttributeValues = new Dictionary<string, AttributeValue> { [":p"] = new() { S = pk } },
+                ProjectionExpression = projection,
+                ExclusiveStartKey = lastKey
+            }, ct).ConfigureAwait(false);
+            items.AddRange(resp.Items);
+            lastKey = resp.LastEvaluatedKey is { Count: > 0 } ? resp.LastEvaluatedKey : null;
+        }
+        while (lastKey != null);
+        return items;
     }
 
     Task DeleteBlobItemAsync(string pk, string key, CancellationToken ct)
@@ -137,13 +153,7 @@ public partial class DynamoDbDocumentStore : IBlobDocumentStore
         if (wanted.Count == 0)
             return;
 
-        var resp = await this.client.QueryAsync(new QueryRequest
-        {
-            TableName = this.TableName,
-            KeyConditionExpression = "pk = :p",
-            ExpressionAttributeValues = new Dictionary<string, AttributeValue> { [":p"] = new() { S = BlobPk(typeName, id) } }
-        }, ct).ConfigureAwait(false);
-        foreach (var item in resp.Items)
+        foreach (var item in await this.QueryBlobPartitionAsync(BlobPk(typeName, id), null, ct).ConfigureAwait(false))
         {
             if (!wanted.TryGetValue(item["sk"].S, out var targets) || !item.TryGetValue("Data", out var data) || data.B == null)
                 continue;

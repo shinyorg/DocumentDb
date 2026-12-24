@@ -231,7 +231,15 @@ static class DocumentCollectionEndpointHandlers
         await AssertUnscoped(http, options, patch ? "patched" : "replaced").ConfigureAwait(false);
 
         var body = await ReadObject(http).ConfigureAwait(false);
-        body[options.IdProperty] ??= id;
+
+        // The route names the document; the body cannot retarget the write to another id.
+        var bodyId = body[options.IdProperty];
+        if (bodyId is null)
+            body[options.IdProperty] = id;
+        else if (bodyId.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Number) || bodyId.ToString() != id)
+            throw new BadRequestException(
+                $"The body's '{options.IdProperty}' does not match the route's id '{id}'. A write targets the document " +
+                "the route names; it cannot move or retarget it.");
 
         var affected = await Collection(http, name, options)
             .Update(body, patch, http.RequestAborted)

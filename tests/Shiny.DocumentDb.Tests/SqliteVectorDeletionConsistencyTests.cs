@@ -452,7 +452,8 @@ public sealed class SqliteVectorDeletionConsistencyTests : IDisposable
             Assert.Equal(1, await tx.Query<VectorDoc>().Count(ct)), default);
         Assert.Equal(first, sql.Count(x => x.Contains("CREATE VIRTUAL TABLE IF NOT EXISTS custom_docs_vec_VectorDoc")));
         Assert.Equal("new", Assert.Single(await store.NearestVectors<VectorDoc>(Probe, 1)).Document.Id);
-        Assert.Equal(first + 1, sql.Count(x => x.Contains("CREATE VIRTUAL TABLE IF NOT EXISTS custom_docs_vec_VectorDoc")));
+        // The unit fully initialized the table before its transaction began, so the store-level search reuses it too.
+        Assert.Equal(first, sql.Count(x => x.Contains("CREATE VIRTUAL TABLE IF NOT EXISTS custom_docs_vec_VectorDoc")));
     }
 
     private async Task<IDocumentStore> SeedAsync()

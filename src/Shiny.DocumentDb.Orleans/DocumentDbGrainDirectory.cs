@@ -46,7 +46,7 @@ public sealed class DocumentDbGrainDirectory : IGrainDirectory
                 cfg.Table = table;
                 cfg.MapVersionProperty(x => x.Version);
             });
-        });
+        }, "grain directory", typeof(GrainDirectoryDocument));
     }
 
     internal static DocumentDbGrainDirectory Create(IServiceProvider services, string name)

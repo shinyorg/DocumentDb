@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace Shiny.DocumentDb;
@@ -49,6 +50,7 @@ public sealed class DocumentQueryString
         null => "NULL",
         string s => $"'{s}'",
         bool b => b ? "true" : "false",
+        IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? "NULL"
     };
 }

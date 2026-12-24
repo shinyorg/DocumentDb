@@ -13,7 +13,7 @@ static class InMemoryFullTextSearch
         string searchText,
         int maxResults) where T : class
     {
-        var queryTerms = Tokenize(searchText).Distinct().ToList();
+        var queryTerms = FullText.FtTokenizer.Tokenize(searchText).Distinct().ToList();
         if (queryTerms.Count == 0 || documents.Count == 0)
             return Array.Empty<FullTextResult<T>>();
 
@@ -22,7 +22,7 @@ static class InMemoryFullTextSearch
         foreach (var (_, text) in documents)
         {
             var counts = new Dictionary<string, int>();
-            foreach (var token in Tokenize(text))
+            foreach (var token in FullText.FtTokenizer.Tokenize(text))
                 counts[token] = counts.TryGetValue(token, out var c) ? c + 1 : 1;
             docTokens.Add(counts);
         }
@@ -60,27 +60,5 @@ static class InMemoryFullTextSearch
         if (scored.Count > maxResults)
             scored.RemoveRange(maxResults, scored.Count - maxResults);
         return scored;
-    }
-
-    static IEnumerable<string> Tokenize(string? text)
-    {
-        if (string.IsNullOrEmpty(text))
-            yield break;
-
-        var start = -1;
-        for (var i = 0; i < text.Length; i++)
-        {
-            if (char.IsLetterOrDigit(text[i]))
-            {
-                if (start < 0) start = i;
-            }
-            else if (start >= 0)
-            {
-                yield return text.Substring(start, i - start).ToLowerInvariant();
-                start = -1;
-            }
-        }
-        if (start >= 0)
-            yield return text.Substring(start).ToLowerInvariant();
     }
 }

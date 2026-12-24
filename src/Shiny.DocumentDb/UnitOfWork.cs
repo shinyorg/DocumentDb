@@ -135,10 +135,6 @@ sealed class UnitOfWork
             i = j;
         }
     }
-
-    /// <summary>Deprecated alias for <see cref="SaveChanges"/>.</summary>
-    [Obsolete("Renamed to SaveChanges. This alias will be removed in a future version.")]
-    public Task Commit(CancellationToken cancellationToken = default) => this.SaveChanges(cancellationToken);
 }
 
 // ── Buffered operation records ──────────────────────────────────────────────

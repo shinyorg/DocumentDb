@@ -1,7 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
-using System.Reflection;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -98,9 +96,9 @@ static class ProjectionTranslator
         return (node.Method.Name, node.Arguments.Count) switch
         {
             ("Count", 1) => ctx.Provider.JsonArrayLength("Data", collectionPath),
-            ("Count", 2) => TranslateCountWithPredicate(node, collectionPath, ctx),
+            ("Count", 2) => TranslateCountWithPredicate(node, ctx),
             ("Any", 1) => $"CASE WHEN {ctx.Provider.JsonArrayLength("Data", collectionPath)} > 0 THEN {ctx.Provider.JsonTrue()} ELSE {ctx.Provider.JsonFalse()} END",
-            ("Any", 2) => TranslateAnyWithPredicate(node, collectionPath, ctx),
+            ("Any", 2) => TranslateAnyWithPredicate(node, ctx),
             ("Sum", 1) => TranslateSimpleAggregate("SUM", node, collectionPath, ctx),
             ("Sum", 2) => TranslateAggregateWithSelector("SUM", node, collectionPath, ctx),
             ("Min", 1) => TranslateSimpleAggregate("MIN", node, collectionPath, ctx),
@@ -160,151 +158,22 @@ static class ProjectionTranslator
         return result;
     }
 
-    static string TranslateCountWithPredicate(MethodCallExpression node, string collectionPath, TranslationContext ctx)
+    // Count(pred) / Any(pred) lower through the same IR as a Where predicate, so a projection's sub-query binds
+    // constants (string-stored enums, dates, LIKE patterns) and treats != / null exactly as the WHERE clause does.
+    static string TranslateCountWithPredicate(MethodCallExpression node, TranslationContext ctx)
     {
-        var lambda = (LambdaExpression)node.Arguments[1];
-        var collectionType = node.Arguments[0].Type;
-        var elementType = GetCollectionElementType(collectionType);
-        var isPrimitive = IsPrimitiveType(elementType);
-        var elementTypeInfo = isPrimitive ? null : ctx.JsonOptions.GetTypeInfo(elementType);
-
-        var innerSql = TranslateInnerPredicate(lambda.Body, lambda.Parameters[0], isPrimitive, elementTypeInfo, ctx);
-        return $"(SELECT COUNT(*) FROM {ctx.Provider.JsonEachFrom("Data", collectionPath)} WHERE {innerSql})";
+        var value = Query.ExpressionLowerer.LowerValue(node, ctx.JsonOptions, ctx.SourceTypeInfo);
+        var (sql, parameters) = Query.SqlPredicateEmitter.EmitValue(value, ctx.Provider, ctx.NextParameterPrefix());
+        ctx.AddParameters(parameters);
+        return sql;
     }
 
-    static string TranslateAnyWithPredicate(MethodCallExpression node, string collectionPath, TranslationContext ctx)
+    static string TranslateAnyWithPredicate(MethodCallExpression node, TranslationContext ctx)
     {
-        var lambda = (LambdaExpression)node.Arguments[1];
-        var collectionType = node.Arguments[0].Type;
-        var elementType = GetCollectionElementType(collectionType);
-        var isPrimitive = IsPrimitiveType(elementType);
-        var elementTypeInfo = isPrimitive ? null : ctx.JsonOptions.GetTypeInfo(elementType);
-
-        var innerSql = TranslateInnerPredicate(lambda.Body, lambda.Parameters[0], isPrimitive, elementTypeInfo, ctx);
-        return $"CASE WHEN EXISTS (SELECT 1 FROM {ctx.Provider.JsonEachFrom("Data", collectionPath)} WHERE {innerSql}) THEN {ctx.Provider.JsonTrue()} ELSE {ctx.Provider.JsonFalse()} END";
-    }
-
-    // ── Inner predicate translation (inside json_each context) ──────
-
-    static string TranslateInnerPredicate(
-        Expression expr,
-        ParameterExpression elementParam,
-        bool isPrimitive,
-        JsonTypeInfo? elementTypeInfo,
-        TranslationContext ctx)
-    {
-        return expr switch
-        {
-            BinaryExpression binary => TranslateInnerBinary(binary, elementParam, isPrimitive, elementTypeInfo, ctx),
-            UnaryExpression { NodeType: ExpressionType.Not } unary =>
-                $"NOT ({TranslateInnerPredicate(unary.Operand, elementParam, isPrimitive, elementTypeInfo, ctx)})",
-            UnaryExpression { NodeType: ExpressionType.Convert } unary =>
-                TranslateInnerPredicate(unary.Operand, elementParam, isPrimitive, elementTypeInfo, ctx),
-            MethodCallExpression method => TranslateInnerMethodCall(method, elementParam, isPrimitive, elementTypeInfo, ctx),
-            MemberExpression member => TranslateInnerMemberAccess(member, elementParam, isPrimitive, elementTypeInfo, ctx),
-            ConstantExpression constant => ctx.AddParameter(constant.Value),
-            ParameterExpression p when p == elementParam && isPrimitive => ctx.Provider.JsonEachPrimitiveValue,
-            _ => throw new NotSupportedException($"Expression '{expr}' is not supported in inner predicates.")
-        };
-    }
-
-    static string TranslateInnerBinary(
-        BinaryExpression node,
-        ParameterExpression elementParam,
-        bool isPrimitive,
-        JsonTypeInfo? elementTypeInfo,
-        TranslationContext ctx)
-    {
-        // Handle null comparisons
-        if (IsNullExpression(node.Right))
-        {
-            var left = TranslateInnerPredicate(node.Left, elementParam, isPrimitive, elementTypeInfo, ctx);
-            var op = node.NodeType == ExpressionType.Equal ? "IS NULL" : "IS NOT NULL";
-            return $"({left} {op})";
-        }
-
-        if (IsNullExpression(node.Left))
-        {
-            var right = TranslateInnerPredicate(node.Right, elementParam, isPrimitive, elementTypeInfo, ctx);
-            var op = node.NodeType == ExpressionType.Equal ? "IS NULL" : "IS NOT NULL";
-            return $"({right} {op})";
-        }
-
-        var leftSql = TranslateInnerPredicate(node.Left, elementParam, isPrimitive, elementTypeInfo, ctx);
-        var sqlOp = node.NodeType switch
-        {
-            ExpressionType.Equal => "=",
-            ExpressionType.NotEqual => "<>",
-            ExpressionType.GreaterThan => ">",
-            ExpressionType.GreaterThanOrEqual => ">=",
-            ExpressionType.LessThan => "<",
-            ExpressionType.LessThanOrEqual => "<=",
-            ExpressionType.AndAlso => "AND",
-            ExpressionType.OrElse => "OR",
-            _ => throw new NotSupportedException($"Binary operator '{node.NodeType}' is not supported in inner predicates.")
-        };
-        var rightSql = TranslateInnerPredicate(node.Right, elementParam, isPrimitive, elementTypeInfo, ctx);
-
-        return $"({leftSql} {sqlOp} {rightSql})";
-    }
-
-    static string TranslateInnerMemberAccess(
-        MemberExpression node,
-        ParameterExpression elementParam,
-        bool isPrimitive,
-        JsonTypeInfo? elementTypeInfo,
-        TranslationContext ctx)
-    {
-        // Captured variable
-        if (TryExtractCapturedValue(node, out var capturedValue))
-            return ctx.AddParameter(capturedValue);
-
-        // Element parameter access
-        if (IsParameterAccess(node, elementParam))
-        {
-            if (isPrimitive)
-                return ctx.Provider.JsonEachPrimitiveValue;
-
-            var chain = BuildMemberChain(node, elementParam);
-            var jsonPath = elementTypeInfo != null
-                ? JsonPropertyNameResolver.BuildJsonPath(ctx.JsonOptions, elementTypeInfo, chain)
-                : string.Join('.', chain);
-
-            return ctx.Provider.JsonExtractElement(jsonPath);
-        }
-
-        throw new NotSupportedException($"Member expression '{node}' is not supported in inner predicates.");
-    }
-
-    static string TranslateInnerMethodCall(
-        MethodCallExpression node,
-        ParameterExpression elementParam,
-        bool isPrimitive,
-        JsonTypeInfo? elementTypeInfo,
-        TranslationContext ctx)
-    {
-        // String methods: Contains, StartsWith, EndsWith
-        if (node.Object != null && node.Method.DeclaringType == typeof(string))
-        {
-            var rawArg = ExtractValue(node.Arguments[0]);
-            // Escape LIKE metacharacters so the search matches literally (see SqlPredicateEmitter.Like).
-            var argValue = rawArg is string s ? ctx.Provider.EscapeLikePattern(s) : rawArg;
-            var paramName = ctx.AddParameter(argValue);
-            var esc = ctx.Provider.LikeEscapeClause;
-
-            var objSql = TranslateInnerPredicate(node.Object, elementParam, isPrimitive, elementTypeInfo, ctx);
-
-            return node.Method.Name switch
-            {
-                "Contains" => $"({objSql} LIKE '%' || {paramName} || '%'{esc})",
-                "StartsWith" => $"({objSql} LIKE {paramName} || '%'{esc})",
-                "EndsWith" => $"({objSql} LIKE '%' || {paramName}{esc})",
-                _ => throw new NotSupportedException($"String method '{node.Method.Name}' is not supported in inner predicates.")
-            };
-        }
-
-        throw new NotSupportedException(
-            $"Method '{node.Method.Name}' on '{node.Method.DeclaringType?.Name}' is not supported in inner predicates.");
+        var predicate = Query.ExpressionLowerer.Lower(node, ctx.JsonOptions, ctx.SourceTypeInfo);
+        var (sql, parameters) = Query.SqlPredicateEmitter.EmitPredicate(predicate, ctx.Provider, ctx.NextParameterPrefix());
+        ctx.AddParameters(parameters);
+        return $"CASE WHEN {sql} THEN {ctx.Provider.JsonTrue()} ELSE {ctx.Provider.JsonFalse()} END";
     }
 
     // ── Helpers ──────────────────────────────────────────────────────
@@ -338,74 +207,6 @@ static class ProjectionTranslator
                 break;
         }
         return chain;
-    }
-
-    static bool IsParameterAccess(Expression node, ParameterExpression param)
-    {
-        var current = node;
-        while (current is MemberExpression m)
-            current = m.Expression;
-        return current == param;
-    }
-
-    [UnconditionalSuppressMessage("Trimming", "IL2075",
-        Justification = "FieldInfo.GetValue on compiler-generated display classes is always preserved when referenced by expression trees.")]
-    static bool TryExtractCapturedValue(MemberExpression node, out object? value)
-    {
-        value = null;
-        var chain = new List<MemberInfo>();
-        Expression? current = node;
-
-        while (current is MemberExpression memberExpr)
-        {
-            chain.Add(memberExpr.Member);
-            current = memberExpr.Expression;
-        }
-
-        if (current is not ConstantExpression constant)
-            return false;
-
-        if (constant.Type.GetCustomAttribute<System.Runtime.CompilerServices.CompilerGeneratedAttribute>() == null
-            && chain.Count == 1
-            && chain[0].DeclaringType != constant.Type)
-            return false;
-
-        var obj = constant.Value;
-        for (var i = chain.Count - 1; i >= 0; i--)
-        {
-            var member = chain[i];
-            if (member is FieldInfo fi)
-                obj = fi.GetValue(obj);
-            else if (member is PropertyInfo pi)
-                obj = pi.GetValue(obj);
-            else
-                return false;
-        }
-
-        value = obj;
-        return true;
-    }
-
-    static object? ExtractValue(Expression expr)
-    {
-        if (expr is ConstantExpression c)
-            return c.Value;
-
-        if (expr is MemberExpression m && TryExtractCapturedValue(m, out var val))
-            return val;
-
-        throw new NotSupportedException($"Cannot extract value from expression '{expr}'.");
-    }
-
-    static bool IsNullExpression(Expression expr)
-    {
-        if (expr is ConstantExpression { Value: null })
-            return true;
-
-        if (expr is MemberExpression member && TryExtractCapturedValue(member, out var val) && val is null)
-            return true;
-
-        return false;
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2070",
@@ -449,7 +250,7 @@ static class ProjectionTranslator
 
     sealed class TranslationContext
     {
-        int paramIndex;
+        int subQueryIndex;
 
         public JsonSerializerOptions JsonOptions { get; }
         public JsonTypeInfo SourceTypeInfo { get; }
@@ -463,14 +264,13 @@ static class ProjectionTranslator
             this.Provider = provider;
         }
 
-        public string AddParameter(object? value)
+        /// <summary>A distinct parameter prefix per emitted sub-query, so their parameters never collide.</summary>
+        public string NextParameterPrefix() => $"@pp{this.subQueryIndex++}x";
+
+        public void AddParameters(Dictionary<string, object?> parameters)
         {
-            var name = $"@pp{this.paramIndex++}";
-            // Normalize like the top-level predicate emitter (ISO dates, enum→underlying, Guid→string, and the
-            // provider's parameter coercion — e.g. SQLite decimal→double) so projection sub-query constants
-            // bind with the same type as the equivalent top-level Where constant.
-            this.Parameters[name] = this.Provider.NormalizeParameterValue(Query.SqlPredicateEmitter.NormalizeValue(value));
-            return name;
+            foreach (var kv in parameters)
+                this.Parameters[kv.Key] = kv.Value;
         }
     }
 }

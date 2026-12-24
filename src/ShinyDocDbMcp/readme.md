@@ -33,8 +33,9 @@ credentials of its own and never accepts them as tool arguments.
 
 ## What the model can and cannot do
 
-- **Read-only by default.** `--allow-writes` is one of *two* locks; the collection must opt in as well, and a
-  collection with a scope filter can never be writable.
+- **Read-only by default.** `--allow-writes` is one of *two* locks; the collection must opt in as well
+  (`"writes": ["insert", "update", "delete"]` in the config file, or `--writable A,B`), and a collection with a
+  scope filter can never be writable. Discovered collections never write.
 - **Page caps** (`--max-page-size`, default 100) so a model cannot pull a table into its context.
 - **Scope filters** (`where` in the config file) are applied server-side and are invisible to the model.
 - **No raw SQL tool**, at all, by design.

@@ -21,9 +21,8 @@ public partial class RedisDocumentStore : IDocumentBackup
         await using var writer = new Utf8JsonWriter(destination, new JsonWriterOptions { Indented = options.Indented });
         writer.WriteStartArray();
 
-        var server = this.GetServer();
         var written = 0;
-        await foreach (var key in server.KeysAsync(database: this.db.Database, pattern: $"{this.keyPrefix}doc:*").WithCancellation(cancellationToken).ConfigureAwait(false))
+        foreach (var key in await this.ScanPatternAsync($"{EscapeGlob(this.keyPrefix)}doc:*", cancellationToken).ConfigureAwait(false))
         {
             var env = await this.GetEnvelopeAsync(key!).ConfigureAwait(false);
             var docType = env?[RedisDocument.TypeName]?.GetValue<string>();

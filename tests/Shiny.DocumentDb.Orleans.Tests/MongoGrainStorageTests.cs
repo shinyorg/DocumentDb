@@ -10,13 +10,14 @@ public class MongoGrainStorageTests(MongoFixture fixture) : GrainStorageTestsBas
 {
     static readonly IServiceProvider EmptyServices = new ServiceCollection().BuildServiceProvider();
 
-    protected override DocumentDbGrainStorage CreateStorage()
+    protected override DocumentDbGrainStorage CreateStorage(bool deleteStateOnClear = true)
     {
         var connectionString = fixture.Container.GetConnectionString();
         var collection = "orleans_" + Guid.NewGuid().ToString("N");
 
         var options = new DocumentDbGrainStorageOptions
         {
+            DeleteStateOnClear = deleteStateOnClear,
             // Exercises the generic IDocumentStore path the MongoDb companion package wires up.
             StoreFactory = _ =>
             {

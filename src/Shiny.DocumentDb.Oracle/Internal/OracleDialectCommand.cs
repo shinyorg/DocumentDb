@@ -1,7 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
-using System.Text.RegularExpressions;
+using System.Text;
 using Oracle.ManagedDataAccess.Client;
 
 namespace Shiny.DocumentDb.Oracle.Internal;
@@ -15,7 +15,7 @@ namespace Shiny.DocumentDb.Oracle.Internal;
 /// (ODP.NET defaults to positional) with the @ prefix stripped, and large strings are bound
 /// as CLOB to clear the VARCHAR2 bind size limit.
 /// </summary>
-sealed partial class OracleDialectCommand(OracleCommand inner) : DbCommand
+sealed class OracleDialectCommand(OracleCommand inner) : DbCommand
 {
     string rawCommandText = "";
 
@@ -160,11 +160,88 @@ sealed partial class OracleDialectCommand(OracleCommand inner) : DbCommand
                 text += " FROM DUAL";
         }
 
-        return ParameterPlaceholder().Replace(text, ":$1");
+        return RewritePlaceholders(text);
     }
 
-    [GeneratedRegex("@([A-Za-z_][A-Za-z0-9_]*)")]
-    private static partial Regex ParameterPlaceholder();
+    // Turns each @name placeholder into :name, leaving alone anything that only looks like one inside a string
+    // literal ('a@acme.com', '$.x?(@.y == 1)'), an Oracle q-quoted literal (q'[...]', used by the PL/SQL DDL), a
+    // quoted identifier or a comment.
+    internal static string RewritePlaceholders(string sql)
+    {
+        var sb = new StringBuilder(sql.Length);
+        var i = 0;
+        while (i < sql.Length)
+        {
+            var end = SkipQuoted(sql, i);
+            if (end > i)
+            {
+                sb.Append(sql, i, end - i);
+                i = end;
+            }
+            else if (sql[i] == '@' && i + 1 < sql.Length && IsIdentifierStart(sql[i + 1]) && (i == 0 || !IsIdentifierPart(sql[i - 1])))
+            {
+                sb.Append(':');
+                i++;
+            }
+            else
+            {
+                sb.Append(sql[i]);
+                i++;
+            }
+        }
+        return sb.ToString();
+    }
+
+    // The index just past the literal, quoted identifier or comment starting at `start`, or `start` itself when none
+    // starts there. An unterminated one runs to the end of the text.
+    static int SkipQuoted(string sql, int start)
+    {
+        var c = sql[start];
+        var next = start + 1 < sql.Length ? sql[start + 1] : '\0';
+
+        if (c == '-' && next == '-')
+        {
+            var eol = sql.IndexOf('\n', start);
+            return eol < 0 ? sql.Length : eol;
+        }
+        if (c == '/' && next == '*')
+        {
+            var close = sql.IndexOf("*/", start + 2, StringComparison.Ordinal);
+            return close < 0 ? sql.Length : close + 2;
+        }
+        if (c is 'q' or 'Q' && next == '\'' && start + 2 < sql.Length && (start == 0 || !IsIdentifierPart(sql[start - 1])))
+        {
+            var closer = sql[start + 2] switch
+            {
+                '[' => ']',
+                '{' => '}',
+                '(' => ')',
+                '<' => '>',
+                var d => d
+            };
+            var close = sql.IndexOf(closer + "'", start + 3, StringComparison.Ordinal);
+            return close < 0 ? sql.Length : close + 2;
+        }
+        if (c is '\'' or '"')
+        {
+            // A doubled quote is an escaped quote inside the literal, not its end.
+            var i = start + 1;
+            while (i < sql.Length)
+            {
+                if (sql[i] == c && i + 1 < sql.Length && sql[i + 1] == c)
+                    i += 2;
+                else if (sql[i] == c)
+                    return i + 1;
+                else
+                    i++;
+            }
+            return sql.Length;
+        }
+        return start;
+    }
+
+    static bool IsIdentifierStart(char c) => char.IsAsciiLetter(c) || c == '_';
+    static bool IsIdentifierPart(char c) => char.IsAsciiLetterOrDigit(c) || c == '_';
 
     protected override void Dispose(bool disposing)
     {

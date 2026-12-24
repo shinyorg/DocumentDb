@@ -143,11 +143,8 @@ public sealed partial class DocumentAdminService
 
         // Paths are interpolated into DDL by the library's own builders and cannot be parameterised,
         // so anything that is not a plain dotted property path is refused outright.
-        foreach (var segment in paths.SelectMany(p => p.Split('.')))
-        {
-            if (segment.Length == 0 || segment.Any(c => !char.IsLetterOrDigit(c) && c != '_'))
-                throw new ArgumentException($"'{string.Join(", ", paths)}' is not a plain dotted property path.", nameof(jsonPaths));
-        }
+        foreach (var path in paths)
+            JsonPathGuard.Require(path, nameof(jsonPaths));
 
         var safeTable = Ado.SafeIdentifier(table);
         var indexName = BuildIndexName(typeName, paths);
@@ -217,6 +214,13 @@ public sealed partial class DocumentAdminService
             throw new ArgumentException("Nothing to explain.", nameof(sql));
 
         var connection = await this.Connect(profileId, ct);
+
+        // "Planned, not executed" holds for one statement. "SELECT 1; DELETE FROM t" behind an EXPLAIN
+        // prefix plans the first and runs the second, so a read-only connection gets the console's guard.
+        if (connection.Profile.ReadOnly && !SqlReadOnlyGuard.IsReadOnly(sql))
+            throw new InvalidOperationException(
+                $"Connection '{connection.Profile.Name}' is read-only; only a single statement that reads can be explained.");
+
         var statements = connection.Provider.BuildExplainSql(sql.Trim().TrimEnd(';'));
 
         if (statements.Count == 0)

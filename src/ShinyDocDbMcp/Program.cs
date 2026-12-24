@@ -19,10 +19,13 @@ const string Usage =
 
     Options
       --table <name>            documents table (default: documents)
-      --types A,B               expose only these TypeName discriminators (default: discover all)
+      --types A,B               expose only these TypeName discriminators (default: discover all);
+                                narrows --config, keeping each named collection's declaration
       --max-page-size <n>       cap on rows per query (default: 100)
       --allow-writes            unlock insert/update/delete — off by default, and each collection
-                                must also opt in. A scoped collection can never be writable.
+                                must also opt in ("writes" in --config, or --writable).
+                                A scoped collection can never be writable.
+      --writable A,B            opt these collections into insert/update/delete (needs --allow-writes)
       --help
 
     Read-only unless --allow-writes is passed. Nothing not registered is visible.
@@ -87,12 +90,10 @@ builder.Services
             var declared = config.Collections.FirstOrDefault(
                 c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
 
-            // A scope filter and a write capability cannot coexist on the schema-free lane (there is no
-            // evaluator for a raw body), so a scoped collection stays read-only whatever --allow-writes says.
+            // Two locks: --allow-writes AND the collection's own opt-in. A discovered collection has no opt-in,
+            // and a scoped one never writes (no evaluator for a raw body on the schema-free lane).
             var scoped = !string.IsNullOrWhiteSpace(declared?.Where);
-            var capabilities = config.AllowWrites && !scoped
-                ? DocumentAICapabilities.All
-                : DocumentAICapabilities.ReadOnly;
+            var capabilities = config.CapabilitiesFor(declared);
 
             mcp.AddCollection(name, capabilities: capabilities, configure: c =>
             {

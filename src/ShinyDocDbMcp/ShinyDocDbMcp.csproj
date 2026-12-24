@@ -39,6 +39,10 @@
     </ItemGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.DocumentDb.Mcp.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
         <None Remove="..\..\readme.md"/>
         <None Include="readme.md" Pack="true" PackagePath="\"/>
     </ItemGroup>

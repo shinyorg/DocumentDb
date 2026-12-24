@@ -12,6 +12,15 @@ public class Customer
     public DateTime Created { get; set; }
     public string? Email { get; set; }
     public Address? Address { get; set; }
+    public DateTime? LastOrder { get; set; }
+    public Guid ExternalId { get; set; }
+    public CustomerTier Tier { get; set; }
+}
+
+public enum CustomerTier
+{
+    Standard,
+    Gold
 }
 
 public class Address

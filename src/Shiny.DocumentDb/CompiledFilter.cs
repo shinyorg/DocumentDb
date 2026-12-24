@@ -217,6 +217,9 @@ sealed class StringCompiledFilter<T> : CompiledFilterCore<T> where T : class
     public StringCompiledFilter(string filter, int arity)
         => (this.format, this.occurrences) = ToPlaceholderFormat(filter, arity);
 
+    /// <summary>The filter rewritten into interpolation placeholders — the parse cache's key text (for tests).</summary>
+    internal string Format => this.format;
+
     public override IDocumentQuery<T> ApplyTo(IDocumentQuery<T> query, object?[] args)
     {
         var values = new object?[this.occurrences.Length];

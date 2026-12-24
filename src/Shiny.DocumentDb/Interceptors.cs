@@ -165,8 +165,49 @@ public sealed class DocumentWriteContext
     public bool Succeeded { get; internal set; }
     public Exception? Error { get; internal set; }
 
+    /// <summary>
+    /// Registers work that must happen only once this write is durable — publishing to a message bus, pushing to a
+    /// sync queue, calling another system — as opposed to work that must be atomic with it (write that through
+    /// <see cref="Session"/> or <see cref="Store"/> instead).
+    /// <list type="bullet">
+    /// <item>Inside a transaction — a unit of work, a session's <c>SaveChanges</c>, an explicit
+    /// <see cref="IDocumentSession.BeginTransaction(CancellationToken)"/>, or a single relational write (which runs
+    /// as an implicit one-operation unit) — the callback is queued and runs after the <b>outermost</b> transaction
+    /// commits, before the committing call returns. It is discarded if the transaction rolls back.</item>
+    /// <item>Where no transaction is pending (stores and lanes that commit each write as it happens, such as the
+    /// late-bound JSON collection lane) it runs immediately, inline in the <c>AfterWrite</c> call, and the returned
+    /// task completes when it has. There the write may still hold the store's connection, so such a callback must
+    /// not call back into the same store (on a single-connection provider like SQLite that waits forever).</item>
+    /// </list>
+    /// Callbacks run in registration order, once each. The data is already committed when they run, so an exception
+    /// from one surfaces from the committing call (<c>SaveChanges</c>, <c>Commit</c>, the write itself) and skips the
+    /// callbacks after it; handle failures inside the callback when that matters.
+    /// </summary>
+    public Task OnCommitted(Func<CancellationToken, Task> callback, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        if (this.CommitSink == null)
+            return callback(cancellationToken);
+
+        this.CommitSink.AddCommitCallback(callback);
+        return Task.CompletedTask;
+    }
+
+    // The pending transaction OnCommitted defers to; null when the write commits as it happens.
+    internal ICommitCallbackSink? CommitSink { get; set; }
+
     // The effective interceptor list for this write, resolved (scope-aware) once when the context is built.
     internal IReadOnlyList<IDocumentInterceptor> Interceptors { get; set; } = [];
+}
+
+/// <summary>A pending transaction that runs <see cref="DocumentWriteContext.OnCommitted"/> callbacks after it
+/// commits and drops them if it rolls back.</summary>
+interface ICommitCallbackSink
+{
+    void AddCommitCallback(Func<CancellationToken, Task> callback);
+
+    /// <summary>Runs (and clears) the queued callbacks — called by the owner once the transaction has committed.</summary>
+    Task RunCommitCallbacksAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -404,7 +445,7 @@ public sealed class InterceptorPipeline
         var list = this.ResolvePerDoc(scope);
         if (list.Count == 0)
             return null;
-        return new DocumentWriteContext { Operation = op, Source = DocumentOperationScope.Current, DocumentType = typeof(T), TypeName = typeName, Id = id, Document = document, JsonFactory = jsonFactory, Store = store, Services = scope, Interceptors = list };
+        return new DocumentWriteContext { Operation = op, Source = DocumentOperationScope.Current, DocumentType = typeof(T), TypeName = typeName, Id = id, Document = document, JsonFactory = jsonFactory, Store = store, Services = scope, Interceptors = list, CommitSink = store as ICommitCallbackSink };
     }
 
     // Resolves the effective scope + per-doc interceptor list for a write built OUTSIDE NewWrite (the late-bound
@@ -476,6 +517,11 @@ public sealed class InterceptorPipeline
 
     // ── Bulk (set-based) execution ──────────────────────────────────────
     public DocumentBulkContext? NewBulk<T>(DocumentOperation op, string typeName, string? whereClause = null, IReadOnlyList<(string Property, object? Value)>? assignments = null, IDocumentQuery<T>? sourceQuery = null) where T : class
+        => this.NewBulk(typeof(T), op, typeName, whereClause, assignments, sourceQuery);
+
+    /// <summary>The late-bound form, for a write that knows its document type only at runtime (a type-keyed JSON
+    /// collection).</summary>
+    internal DocumentBulkContext? NewBulk(Type documentType, DocumentOperation op, string typeName, string? whereClause = null, IReadOnlyList<(string Property, object? Value)>? assignments = null, object? sourceQuery = null)
     {
         if (!this.HasAnyBulk || DocumentOperationScope.Suppressed)
             return null;
@@ -483,7 +529,7 @@ public sealed class InterceptorPipeline
         var list = this.ResolveBulk(scope);
         if (list.Count == 0)
             return null;
-        return new DocumentBulkContext { Operation = op, Source = DocumentOperationScope.Current, DocumentType = typeof(T), TypeName = typeName, WhereClause = whereClause, Assignments = assignments ?? [], SourceQuery = sourceQuery, Services = scope, Interceptors = list };
+        return new DocumentBulkContext { Operation = op, Source = DocumentOperationScope.Current, DocumentType = documentType, TypeName = typeName, WhereClause = whereClause, Assignments = assignments ?? [], SourceQuery = sourceQuery, Services = scope, Interceptors = list };
     }
 
     /// <summary>Runs the before-bulk chain. Returns false when an interceptor called

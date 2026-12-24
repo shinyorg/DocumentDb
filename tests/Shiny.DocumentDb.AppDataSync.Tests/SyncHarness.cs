@@ -79,27 +79,7 @@ public sealed class SyncHarness : IDisposable
         {
             var opts = new SyncDocumentOptions<T>();
             configure?.Invoke(opts);
-            registry.Add(new SyncDocumentRegistration
-            {
-                DocumentType = typeof(T),
-                OutboundKinds = opts.OutboundKinds,
-                InboundMode = opts.InboundMode,
-                UseMergePatchConflicts = opts.UseMergePatchConflicts,
-                Queue = (m, verb, entity) => m.Queue(verb, (T)entity),
-                BufferUpsert = (uow, entity) => uow.Upsert((T)entity),
-                BufferUpdate = (uow, entity) => uow.Update((T)entity),
-                BufferRemove = (uow, entity) =>
-                {
-                    var idGetter = SyncDeleteEntityFactory.CreateIdGetter<T>();
-                    var id = idGetter(entity);
-                    if (id != null)
-                        uow.Remove<T>(id);
-                },
-                BuildDeleteEntity = SyncDeleteEntityFactory.Create<T>(),
-                CreateProbe = () => Activator.CreateInstance<T>(),
-                SerializeViaSync = probe => Shiny.Json.Default.Serialize((T)probe),
-                SerializeViaStore = (probe, options) => System.Text.Json.JsonSerializer.Serialize((T)probe, options)
-            });
+            registry.Add(SyncDocumentRegistration.Create(opts));
             return this;
         }
     }

@@ -31,8 +31,11 @@ public partial class DocumentStore : IDocumentBackup
                 && this.provider.MaxBlobSize > 0
                 && TableHasBlobMapping(this.options, table);
 
+            // A multi-tenant store's rows carry their TenantId; it travels with the record so a restore puts each row
+            // back under its tenant instead of leaving it invisible to every tenant.
+            var withTenant = this.tenantIdAccessor != null;
             await using var cmd = session.CreateCommand();
-            var sql = $"SELECT Id, TypeName, Data, CreatedAt, UpdatedAt FROM {Qt(table)}";
+            var sql = $"SELECT Id, TypeName, Data, CreatedAt, UpdatedAt{(withTenant ? ", TenantId" : "")} FROM {Qt(table)}";
             if (options.DocTypes is { Count: > 0 })
             {
                 var names = options.DocTypes.ToList();
@@ -43,31 +46,33 @@ public partial class DocumentStore : IDocumentBackup
             cmd.CommandText = sql + ";";
             this.Log(cmd.CommandText);
 
+            string? ReadTenant(DbDataReader reader) => withTenant && !reader.IsDBNull(5) ? reader.GetString(5) : null;
+
             if (!includeBlobs)
             {
                 await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
                     BackupStreams.WriteRecord(
                         writer, reader.GetString(0), reader.GetString(1), reader.GetString(2),
-                        ReadTimestamp(reader, 3), ReadTimestamp(reader, 4));
+                        ReadTimestamp(reader, 3), ReadTimestamp(reader, 4), tenantId: ReadTenant(reader));
                 return;
             }
 
             // Buffer the document rows first, then read each doc's blobs — the shared-connection providers
             // (SQLite/DuckDB) can't run the blob query while the document reader is still open. Only the doc
             // metadata is buffered; payloads are read one document at a time.
-            var docs = new List<(string Id, string TypeName, string Data, DateTimeOffset? Ca, DateTimeOffset? Ua)>();
+            var docs = new List<(string Id, string TypeName, string Data, DateTimeOffset? Ca, DateTimeOffset? Ua, string? Tenant)>();
             await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
             {
                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
                     docs.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2),
-                              ReadTimestamp(reader, 3), ReadTimestamp(reader, 4)));
+                              ReadTimestamp(reader, 3), ReadTimestamp(reader, 4), ReadTenant(reader)));
             }
 
             foreach (var d in docs)
             {
                 var blobs = await this.ReadBlobsForExportAsync(session, table, d.Id, d.TypeName, ct).ConfigureAwait(false);
-                BackupStreams.WriteRecord(writer, d.Id, d.TypeName, d.Data, d.Ca, d.Ua, blobs);
+                BackupStreams.WriteRecord(writer, d.Id, d.TypeName, d.Data, d.Ca, d.Ua, blobs, d.Tenant);
             }
         }, ct);
 
@@ -160,7 +165,11 @@ public partial class DocumentStore : IDocumentBackup
 
         await this.ExecuteAsync(this.options.TableName, async session =>
         {
-            var initialized = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { this.options.TableName };
+            // Every table is initialized up front, before any transaction opens: table DDL must not run inside the
+            // SingleTransaction (a command without the pending transaction is rejected by SqlClient / MySqlConnector /
+            // Microsoft.Data.Sqlite, and a rollback would drop a table the init cache believes exists).
+            await this.EnsureDocumentTablesAsync(session, cancellationToken).ConfigureAwait(false);
+
             // Buffer by docType (the TypeName column) — a shared table holds many types but every multi-row
             // statement binds a single @typeName, so each chunk must be type-homogeneous.
             var buffers = new Dictionary<string, List<RawBulkRow>>(StringComparer.Ordinal);
@@ -175,8 +184,6 @@ public partial class DocumentStore : IDocumentBackup
                     return;
 
                 var table = this.options.ResolveTableName(docType);
-                if (initialized.Add(table))
-                    await this.EnsureTableInitializedAsync(session, table, cancellationToken).ConfigureAwait(false);
 
                 var tx = singleTx;
                 var ownTx = tx == null;
@@ -202,6 +209,9 @@ public partial class DocumentStore : IDocumentBackup
                     var canBulkCopy = this.provider.SupportsBulkCopy
                         && !hasTimestamps
                         && (this.tenantIdAccessor == null || this.provider.SupportsBulkCopyWithTenant);
+                    // SkipExisting has to know which rows it actually inserted before it can stamp their tenant, so a
+                    // tenanted chunk goes row by row.
+                    var tenanted = this.tenantIdAccessor != null && rows.Any(r => r.TenantId != null);
                     if (options.Mode == BulkWriteMode.Insert && canBulkCopy)
                     {
                         try
@@ -216,9 +226,26 @@ public partial class DocumentStore : IDocumentBackup
                                 ?? new InvalidOperationException($"A document of type '{docType}' has a duplicate Id in the import chunk.", ex);
                         }
                     }
+                    else if (tenanted && options.Mode == BulkWriteMode.SkipExisting)
+                    {
+                        affected = 0;
+                        foreach (var row in rows)
+                        {
+                            var inserted = await this.InsertRowUnlessStoredAsync(session.Connection, tx, table, docType, row, cancellationToken).ConfigureAwait(false);
+                            if (inserted > 0)
+                                await this.RestoreRowTenantAsync(session.Connection, tx, table, docType, row, cancellationToken).ConfigureAwait(false);
+                            affected += inserted;
+                        }
+                    }
                     else
                     {
                         affected = await this.BulkWriteChunkAsync(session.Connection, tx, table, docType, rows, options.Mode, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (tenanted && options.Mode != BulkWriteMode.SkipExisting)
+                    {
+                        foreach (var row in rows.Where(r => r.TenantId != null))
+                            await this.RestoreRowTenantAsync(session.Connection, tx, table, docType, row, cancellationToken).ConfigureAwait(false);
                     }
 
                     // Restore blob payloads that travelled inline (v2 backup) into the sidecar, in the same
@@ -252,7 +279,7 @@ public partial class DocumentStore : IDocumentBackup
                 catch
                 {
                     if (ownTx)
-                        await tx.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                        await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                     throw;
                 }
                 finally
@@ -273,7 +300,7 @@ public partial class DocumentStore : IDocumentBackup
                         rows = new List<RawBulkRow>(chunkSize);
                         buffers[doc.DocType] = rows;
                     }
-                    rows.Add(new RawBulkRow(doc.Id, Encoding.UTF8.GetString(doc.Data.Span), doc.CreatedAt, doc.UpdatedAt, doc.Blobs));
+                    rows.Add(new RawBulkRow(doc.Id, Encoding.UTF8.GetString(doc.Data.Span), doc.CreatedAt, doc.UpdatedAt, doc.Blobs, doc.TenantId));
                     if (rows.Count >= chunkSize)
                         await FlushAsync(doc.DocType, rows).ConfigureAwait(false);
                 }
@@ -291,7 +318,7 @@ public partial class DocumentStore : IDocumentBackup
             catch
             {
                 if (singleTx != null)
-                    await singleTx.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    await singleTx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                 throw;
             }
             finally
@@ -302,6 +329,20 @@ public partial class DocumentStore : IDocumentBackup
         }, cancellationToken).ConfigureAwait(false);
 
         return new BulkRestoreResult(read, written, skipped, chunksCommitted);
+    }
+
+    // The bulk statements are provider-built and carry no TenantId column, so an imported row's tenant is written
+    // back in the chunk's transaction once the row exists.
+    async Task RestoreRowTenantAsync(DbConnection connection, DbTransaction transaction, string table, string typeName, RawBulkRow row, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = $"UPDATE {Qt(table)} SET TenantId = @tenantId WHERE Id = @id AND TypeName = @typeName;";
+        AddParameter(cmd, "@tenantId", row.TenantId);
+        AddParameter(cmd, "@id", row.Id);
+        AddParameter(cmd, "@typeName", typeName);
+        this.Log(cmd.CommandText);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     async Task RestoreChunkBlobsAsync(

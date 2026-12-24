@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Globalization;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -97,7 +98,7 @@ static class ExpressionInterpreter
         {
             ExpressionType.Convert or ExpressionType.ConvertChecked => operand is null ? null : ChangeType(operand, Nullable.GetUnderlyingType(u.Type) ?? u.Type),
             ExpressionType.Not => operand is bool b ? !b : ~Convert.ToInt64(operand),
-            ExpressionType.Negate or ExpressionType.NegateChecked => -Convert.ToDouble(operand),
+            ExpressionType.Negate or ExpressionType.NegateChecked => -Convert.ToDouble(operand, CultureInfo.InvariantCulture),
             ExpressionType.TypeAs => u.Type.IsInstanceOfType(operand) ? operand : null,
             _ => throw new NotSupportedException($"Unary '{u.NodeType}' is not supported.")
         };
@@ -174,8 +175,8 @@ static class ExpressionInterpreter
             };
         }
 
-        var dl = Convert.ToDouble(left);
-        var dr = Convert.ToDouble(right);
+        var dl = Convert.ToDouble(left, CultureInfo.InvariantCulture);
+        var dr = Convert.ToDouble(right, CultureInfo.InvariantCulture);
         return b.NodeType switch
         {
             ExpressionType.GreaterThan => dl > dr,
@@ -244,12 +245,12 @@ static class ExpressionInterpreter
         switch (mc.Method.Name)
         {
             case "Avg":
-                return values.Count == 0 ? 0d : values.Average(v => Convert.ToDouble(v));
+                return values.Count == 0 ? 0d : values.Average(v => Convert.ToDouble(v, CultureInfo.InvariantCulture));
             case "Sum":
                 if (values.Count == 0) return 0m;
                 return values.Any(v => v is double or float)
-                    ? values.Sum(v => Convert.ToDouble(v))
-                    : values.Aggregate(0m, (a, v) => a + Convert.ToDecimal(v));
+                    ? values.Sum(v => Convert.ToDouble(v, CultureInfo.InvariantCulture))
+                    : values.Aggregate(0m, (a, v) => a + Convert.ToDecimal(v, CultureInfo.InvariantCulture));
             case "Min":
                 // Comparable-based (not numeric-coerced) so Min/Max work over dates and strings too, matching
                 // the relational MIN/MAX over a typed column.
@@ -280,7 +281,7 @@ static class ExpressionInterpreter
         var underlying = Nullable.GetUnderlyingType(target) ?? target;
         if (underlying.IsEnum)
             return Enum.ToObject(underlying, value);
-        return value is IConvertible ? Convert.ChangeType(value, underlying) : value;
+        return value is IConvertible ? Convert.ChangeType(value, underlying, CultureInfo.InvariantCulture) : value;
     }
 
     // (int)x.Ref.Value where the union holds a string: a cast of a C# union's value to a case it does not hold.
@@ -303,7 +304,7 @@ static class ExpressionInterpreter
         if (a is null || b is null)
             return a is null && b is null;
         if (a.GetType() != b.GetType() && a is IConvertible && b is IConvertible)
-            return Equals(Convert.ToDouble(a), Convert.ToDouble(b));
+            return Equals(Convert.ToDouble(a, CultureInfo.InvariantCulture), Convert.ToDouble(b, CultureInfo.InvariantCulture));
         return Equals(a, b);
     }
 
@@ -340,6 +341,6 @@ static class ExpressionInterpreter
             return value;
         if (target.IsEnum)
             return Enum.ToObject(target, value);
-        return value is IConvertible ? Convert.ChangeType(value, target) : value;
+        return value is IConvertible ? Convert.ChangeType(value, target, CultureInfo.InvariantCulture) : value;
     }
 }

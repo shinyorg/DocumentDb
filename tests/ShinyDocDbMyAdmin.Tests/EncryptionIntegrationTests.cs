@@ -729,8 +729,8 @@ public sealed class EncryptionIntegrationTests : IAsyncLifetime
     {
         // Not a rule the model is asked to follow: the function does not exist. A decrypted value would be
         // posted to a third-party model endpoint, which is the whole argument.
-        Assert.DoesNotContain(AiToolSurface.ToolNames, n => n.Contains("decrypt", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(AiToolSurface.ToolNames, n => n.Contains("reveal", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(AiToolSurface.ReadOnlyToolNames, n => n.Contains("decrypt", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(AiToolSurface.ReadOnlyToolNames, n => n.Contains("reveal", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>

@@ -394,6 +394,78 @@ public class StreamRewindTests(PostgresFixture fixture)
         Assert.Equal(["e4", "e5"], replayed);
     }
 
+    async Task<List<IBatchContainer>> ReceiveAll(IQueueAdapter adapter, QueueId queueId, DocumentDbStreamOptions options, int expected)
+    {
+        var receiver = adapter.CreateReceiver(queueId);
+        await receiver.Initialize(TimeSpan.FromSeconds(30));
+        var all = new List<IBatchContainer>();
+        for (var i = 0; i < 50 && all.Count < expected; i++)
+        {
+            all.AddRange(await receiver.GetQueueMessagesAsync(100));
+            this.clock.Advance(options.MaxPollInterval + TimeSpan.FromSeconds(1));
+        }
+        return all;
+    }
+
+    static List<string> ReadAll(IQueueCacheCursor cursor)
+    {
+        var replayed = new List<string>();
+        while (cursor.MoveNext())
+        {
+            var batch = cursor.GetCurrent(out var ex);
+            Assert.Null(ex);
+            if (batch != null)
+                replayed.AddRange(batch.GetEvents<string>().Select(t => t.Item1));
+        }
+        return replayed;
+    }
+
+    [Fact]
+    public async Task Rewind_HandsOverToTheLiveCacheWithoutRedeliveringTheSeamBatch()
+    {
+        // Storage and the live window overlap (e3..e5 are in both). The replay reads e1..e5 from the table and
+        // then rejoins the live cache — which must start AFTER e5, not on it.
+        var (factory, adapter, options) = await this.Create();
+        var streamId = StreamId.Create("ns", Guid.NewGuid());
+        var queueId = factory.GetStreamQueueMapper().GetQueueForStream(streamId);
+
+        for (var i = 1; i <= 5; i++)
+            await adapter.QueueMessageBatchAsync<string>(streamId, [$"e{i}"], null!, []);
+
+        var received = await this.ReceiveAll(adapter, queueId, options, 5);
+        Assert.Equal(5, received.Count);
+
+        var cache = factory.GetQueueAdapterCache().CreateQueueCache(queueId);
+        cache.AddToCache(received.Skip(2).ToList());
+
+        var first = ((DocumentDbBatchContainer)received[0]).SequenceNumber;
+        var replayed = ReadAll(cache.GetCacheCursor(streamId, new EventSequenceTokenV2(first - 1)));
+
+        Assert.Equal(["e1", "e2", "e3", "e4", "e5"], replayed);
+    }
+
+    [Fact]
+    public async Task Resume_InsideTheLiveWindow_IsServedFromMemory_AfterTheToken()
+    {
+        var (factory, adapter, options) = await this.Create();
+        var streamId = StreamId.Create("ns", Guid.NewGuid());
+        var queueId = factory.GetStreamQueueMapper().GetQueueForStream(streamId);
+
+        for (var i = 1; i <= 5; i++)
+            await adapter.QueueMessageBatchAsync<string>(streamId, [$"e{i}"], null!, []);
+
+        var received = await this.ReceiveAll(adapter, queueId, options, 5);
+        var cache = factory.GetQueueAdapterCache().CreateQueueCache(queueId);
+        cache.AddToCache(received.Skip(2).ToList());
+
+        // e3 is the oldest cached batch: resuming after it needs nothing older, so no history cursor is built.
+        var e3 = ((DocumentDbBatchContainer)received[2]).SequenceNumber;
+        var cursor = cache.GetCacheCursor(streamId, new EventSequenceTokenV2(e3));
+
+        Assert.IsType<SimpleQueueCacheCursor>(cursor);
+        Assert.Equal(["e4", "e5"], ReadAll(cursor));
+    }
+
     [Fact]
     public async Task Rewind_OnlyReplaysTheRequestedStream()
     {

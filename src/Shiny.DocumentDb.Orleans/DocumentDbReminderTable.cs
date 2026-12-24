@@ -52,7 +52,7 @@ public sealed class DocumentDbReminderTable : IReminderTable
                 cfg.Table = table;
                 cfg.MapVersionProperty(x => x.Version);
             });
-        });
+        }, "reminder table", typeof(ReminderDocument));
     }
 
     public Task Init() => this.store.Count<ReminderDocument>();

@@ -240,13 +240,29 @@ sealed class GroupGrammarParser
                 case '.': tokens.Add(new Token(TokKind.Dot, ".")); i++; continue;
                 case '\'':
                 {
+                    // A doubled quote ('') is an escaped quote, as in the Where grammar: 'O''Brien'.
                     var sb = new System.Text.StringBuilder();
                     i++;
-                    while (i < input.Length && input[i] != '\'')
-                        sb.Append(input[i++]);
-                    if (i >= input.Length)
+                    var closed = false;
+                    while (!closed && i < input.Length)
+                    {
+                        if (input[i] != '\'')
+                        {
+                            sb.Append(input[i++]);
+                        }
+                        else if (i + 1 < input.Length && input[i + 1] == '\'')
+                        {
+                            sb.Append('\'');
+                            i += 2;
+                        }
+                        else
+                        {
+                            closed = true;
+                            i++; // closing quote
+                        }
+                    }
+                    if (!closed)
                         throw Err("Unterminated string literal.");
-                    i++; // closing quote
                     tokens.Add(new Token(TokKind.String, sb.ToString()));
                     continue;
                 }

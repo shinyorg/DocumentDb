@@ -19,8 +19,9 @@ public partial class DocumentStore : Internal.IExplicitTransactionEngine, Diagno
     /// <summary>
     /// Opens an explicit, caller-controlled transaction. In shared mode the store's single connection is taken
     /// under the semaphore (serializing the whole store until the unit completes); in pooled mode a fresh
-    /// connection is opened. Table DDL is committed BEFORE the transaction so a rollback cannot drop a table the
-    /// process-wide init cache still believes exists.
+    /// connection is opened. Every document table is initialized BEFORE the transaction (see
+    /// <see cref="EnsureDocumentTablesAsync"/>), so a rollback cannot drop a table the process-wide init cache still
+    /// believes exists and no DDL runs inside the caller's transaction.
     /// </summary>
     async Task<ExplicitUnit> Internal.IExplicitTransactionEngine.BeginExplicitUnitAsync(System.Data.IsolationLevel isolationLevel, CancellationToken ct)
     {
@@ -36,8 +37,7 @@ public partial class DocumentStore : Internal.IExplicitTransactionEngine, Diagno
             {
                 await this.EnsureSharedConnectionInitializedAsync(ct).ConfigureAwait(false);
                 var session = new DocumentStoreSession(this.sharedConnection!);
-                await this.EnsureTableInitializedAsync(session, this.options.TableName, ct).ConfigureAwait(false);
-                await this.EnsureUniqueIndexTablesAsync(session, ct).ConfigureAwait(false);
+                await this.EnsureDocumentTablesAsync(session, ct).ConfigureAwait(false);
                 var tx = await Begin(this.sharedConnection!).ConfigureAwait(false);
                 return this.CreateExplicitUnit(this.sharedConnection!, tx, ownsConnection: false,
                     release: () => { this.sharedSemaphore.Release(); return ValueTask.CompletedTask; });
@@ -57,8 +57,7 @@ public partial class DocumentStore : Internal.IExplicitTransactionEngine, Diagno
             if (this.provider.SupportsVector && this.options.Mappings.VectorMappings.Count > 0)
                 await this.provider.LoadVectorExtensionAsync(conn, ct).ConfigureAwait(false);
             var session = new DocumentStoreSession(conn);
-            await this.EnsureTableInitializedAsync(session, this.options.TableName, ct).ConfigureAwait(false);
-            await this.EnsureUniqueIndexTablesAsync(session, ct).ConfigureAwait(false);
+            await this.EnsureDocumentTablesAsync(session, ct).ConfigureAwait(false);
             var tx = await Begin(conn).ConfigureAwait(false);
             return this.CreateExplicitUnit(conn, tx, ownsConnection: true, release: () => ValueTask.CompletedTask);
         }
@@ -74,7 +73,7 @@ public partial class DocumentStore : Internal.IExplicitTransactionEngine, Diagno
         var pending = new List<Action>();
         var store = new TransactionalDocumentStore(
             conn, tx, this.options, this.provider, this.jsonOptions, this.logging, this.idCache,
-            this.tableInitTasks, this.broadcaster, pending, this);
+            this.broadcaster, pending, this);
         return new ExplicitUnit(store, tx, conn, ownsConnection, release, pending);
     }
 }

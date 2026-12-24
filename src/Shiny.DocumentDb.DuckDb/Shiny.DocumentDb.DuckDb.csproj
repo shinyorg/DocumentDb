@@ -8,6 +8,9 @@
         <PackageReference Include="DuckDB.NET.Data.Full" />
     </ItemGroup>
     <ItemGroup>
+        <InternalsVisibleTo Include="Shiny.DocumentDb.Tests" />
+    </ItemGroup>
+    <ItemGroup>
         <ProjectReference Include="..\Shiny.DocumentDb\Shiny.DocumentDb.csproj" />
     </ItemGroup>
 </Project>

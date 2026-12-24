@@ -12,7 +12,7 @@ public static class FtQueryEvaluator
     public static bool Matches(FtQuery query, string? text)
     {
         RejectPureNegation(query.Root);
-        var tokens = Tokenize(text);
+        var tokens = FtTokenizer.Tokenize(text);
         return Match(query.Root, tokens);
     }
 
@@ -21,7 +21,7 @@ public static class FtQueryEvaluator
     public static double Score(FtQuery query, string? text)
     {
         RejectPureNegation(query.Root);
-        var tokens = Tokenize(text);
+        var tokens = FtTokenizer.Tokenize(text);
         return Match(query.Root, tokens) ? Math.Max(double.Epsilon, ScoreNode(query.Root, tokens, 1.0)) : 0;
     }
 
@@ -98,7 +98,9 @@ public static class FtQueryEvaluator
         _ => 0
     };
 
-    // All phrase terms occur within a window of (terms.Count + slop) positions, in any order.
+    // slop 0 (an exact phrase): the terms occur at consecutive positions, in order. slop > 0 (proximity):
+    // every term — counting repeats — occurs within a window of (terms.Count + slop) positions, in any order
+    // (matching the unordered NEAR semantics of the pushdown engines).
     static bool PhraseMatch(IReadOnlyList<string> terms, IReadOnlyList<string> tokens, int slop)
     {
         if (terms.Count == 0)
@@ -106,12 +108,33 @@ public static class FtQueryEvaluator
         if (terms.Count == 1)
             return tokens.Contains(terms[0]);
 
+        return slop == 0 ? ExactPhraseMatch(terms, tokens) : ProximityMatch(terms, tokens, slop);
+    }
+
+    static bool ExactPhraseMatch(IReadOnlyList<string> terms, IReadOnlyList<string> tokens)
+    {
+        for (var start = 0; start + terms.Count <= tokens.Count; start++)
+        {
+            var k = 0;
+            while (k < terms.Count && tokens[start + k] == terms[k])
+                k++;
+            if (k == terms.Count)
+                return true;
+        }
+        return false;
+    }
+
+    static bool ProximityMatch(IReadOnlyList<string> terms, IReadOnlyList<string> tokens, int slop)
+    {
+        var required = terms.GroupBy(t => t, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var window = terms.Count + slop;
-        for (var start = 0; start + terms.Count <= tokens.Count + slop && start < tokens.Count; start++)
+        for (var start = 0; start < tokens.Count; start++)
         {
             var end = Math.Min(tokens.Count, start + window);
-            var slice = tokens.Skip(start).Take(end - start).ToList();
-            if (terms.All(slice.Contains))
+            var available = tokens.Skip(start).Take(end - start)
+                .GroupBy(t => t, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            if (required.All(r => available.TryGetValue(r.Key, out var n) && n >= r.Value))
                 return true;
         }
         return false;
@@ -138,28 +161,4 @@ public static class FtQueryEvaluator
 
     static NotSupportedException FieldUnsupported() => new(
         "Field-scoped Lucene terms ('field:foo') are not supported in v1 — the query searches all mapped full-text properties.");
-
-    static List<string> Tokenize(string? text)
-    {
-        var tokens = new List<string>();
-        if (string.IsNullOrEmpty(text))
-            return tokens;
-
-        var start = -1;
-        for (var i = 0; i < text.Length; i++)
-        {
-            if (char.IsLetterOrDigit(text[i]))
-            {
-                if (start < 0) start = i;
-            }
-            else if (start >= 0)
-            {
-                tokens.Add(text.Substring(start, i - start).ToLowerInvariant());
-                start = -1;
-            }
-        }
-        if (start >= 0)
-            tokens.Add(text.Substring(start).ToLowerInvariant());
-        return tokens;
-    }
 }

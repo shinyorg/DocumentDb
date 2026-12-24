@@ -204,7 +204,7 @@ public sealed class AiChatSession : IChatSession
 
         var text = new StringBuilder();
         var toolsUsed = new List<string>();
-        List<AiChatMessage> turn = [];
+        List<ChatResponseUpdate> updates = [];
 
         await foreach (var update in this.client.GetStreamingResponseAsync(this.history, options, ct))
         {
@@ -226,8 +226,13 @@ public sealed class AiChatSession : IChatSession
                 }
             }
 
-            turn.Add(new AiChatMessage(update.Role ?? ChatRole.Assistant, [.. update.Contents]));
+            updates.Add(update);
         }
+
+        // Streaming delivers a message as many small updates - often one per token. Coalesced back into
+        // whole messages before they enter history, or the next request would replay hundreds of
+        // one-word assistant messages to the model instead of the reply it actually gave.
+        var turn = updates.ToChatResponse().Messages;
 
         var final = reply with
         {

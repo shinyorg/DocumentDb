@@ -14,7 +14,7 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
     readonly IQueryExecutor executor;
     readonly JsonTypeInfo<TSource>? sourceTypeInfo;
     readonly List<Expression<Func<TSource, bool>>> wheres;
-    readonly List<(Expression<Func<TSource, object>> Selector, bool IsDescending)> orderBys;
+    readonly Func<(string Clause, Dictionary<string, object?>? Parameters)> buildOrderBy;
     readonly Expression<Func<TSource, TResult>> selector;
     readonly JsonTypeInfo<TResult>? resultTypeInfo;
     readonly int? paginateOffset;
@@ -26,7 +26,7 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
         IQueryExecutor executor,
         JsonTypeInfo<TSource>? sourceTypeInfo,
         List<Expression<Func<TSource, bool>>> wheres,
-        List<(Expression<Func<TSource, object>> Selector, bool IsDescending)> orderBys,
+        Func<(string Clause, Dictionary<string, object?>? Parameters)> buildOrderBy,
         Expression<Func<TSource, TResult>> selector,
         JsonTypeInfo<TResult>? resultTypeInfo,
         int? paginateOffset,
@@ -37,7 +37,7 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
         this.executor = executor;
         this.sourceTypeInfo = sourceTypeInfo;
         this.wheres = new List<Expression<Func<TSource, bool>>>(wheres);
-        this.orderBys = new List<(Expression<Func<TSource, object>>, bool)>(orderBys);
+        this.buildOrderBy = buildOrderBy;
         this.selector = selector;
         this.resultTypeInfo = resultTypeInfo;
         this.paginateOffset = paginateOffset;
@@ -92,8 +92,8 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
     {
         var srcTypeInfo = RequireSourceTypeInfo();
         var (whereClause, whereParams) = BuildWhereClause(srcTypeInfo);
-        var orderByClause = BuildOrderByClause(srcTypeInfo);
         var paginationClause = BuildPaginationClause();
+        var (orderByClause, orderByParams) = this.BuildOrderByClause(paginationClause);
         var typeName = this.executor.ResolveTypeName<TSource>();
         var tableName = this.executor.ResolveTableName<TSource>();
         var useAggregate = ContainsSqlAggregates(this.selector.Body);
@@ -131,6 +131,9 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
                 parameters[kv.Key] = kv.Value;
         foreach (var kv in projParams)
             parameters[kv.Key] = kv.Value;
+        if (orderByParams != null)
+            foreach (var kv in orderByParams)
+                parameters[kv.Key] = kv.Value;
 
         return new DocumentQueryString(sql, parameters);
     }
@@ -139,8 +142,8 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
     {
         var srcTypeInfo = RequireSourceTypeInfo();
         var (whereClause, whereParams) = BuildWhereClause(srcTypeInfo);
-        var orderByClause = BuildOrderByClause(srcTypeInfo);
         var paginationClause = BuildPaginationClause();
+        var (orderByClause, orderByParams) = this.BuildOrderByClause(paginationClause);
         var typeName = this.executor.ResolveTypeName<TSource>();
         var tableName = this.executor.ResolveTableName<TSource>();
         var useAggregate = ContainsSqlAggregates(this.selector.Body);
@@ -181,6 +184,8 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
             if (whereParams != null)
                 DocumentQuery<TSource>.BindDictionaryParameters(cmd, whereParams);
             DocumentQuery<TSource>.BindDictionaryParameters(cmd, projParams);
+            if (orderByParams != null)
+                DocumentQuery<TSource>.BindDictionaryParameters(cmd, orderByParams);
 
             this.executor.Logging?.Invoke(cmd.CommandText);
             return await DocumentQuery<TSource>.ReadListAsync(cmd, this.DeserializeResult, ct).ConfigureAwait(false);
@@ -191,8 +196,8 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
     {
         var srcTypeInfo = RequireSourceTypeInfo();
         var (whereClause, whereParams) = BuildWhereClause(srcTypeInfo);
-        var orderByClause = BuildOrderByClause(srcTypeInfo);
         var paginationClause = BuildPaginationClause();
+        var (orderByClause, orderByParams) = this.BuildOrderByClause(paginationClause);
         var typeName = this.executor.ResolveTypeName<TSource>();
         var tableName = this.executor.ResolveTableName<TSource>();
         var useAggregate = ContainsSqlAggregates(this.selector.Body);
@@ -234,6 +239,8 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
                 if (whereParams != null)
                     DocumentQuery<TSource>.BindDictionaryParameters(cmd, whereParams);
                 DocumentQuery<TSource>.BindDictionaryParameters(cmd, projParams);
+                if (orderByParams != null)
+                    DocumentQuery<TSource>.BindDictionaryParameters(cmd, orderByParams);
             },
             this.DeserializeResult,
             ct);
@@ -361,23 +368,18 @@ internal sealed class ProjectedDocumentQuery<TSource, TResult> : IDocumentQuery<
         if (this.paginateTake == null)
             return "";
 
-        return " " + this.executor.Provider.BuildPaginationClause(this.paginateOffset!.Value, this.paginateTake.Value);
+        return " " + this.executor.Provider.BuildPaginationClause(this.paginateOffset ?? 0, this.paginateTake.Value);
     }
 
-    string BuildOrderByClause(JsonTypeInfo<TSource> typeInfo)
+    // The source query's ORDER BY (typed extraction, so numbers sort numerically on every provider; computed and
+    // function keys included). Paging with no ordering still needs one — SQL Server rejects OFFSET/FETCH without
+    // it — so it gets the same no-op order the source query uses (the Oracle dialect strips it).
+    (string Clause, Dictionary<string, object?>? Parameters) BuildOrderByClause(string paginationClause)
     {
-        if (this.orderBys.Count == 0)
-            return "";
-
-        var provider = this.executor.Provider;
-        var parts = new List<string>(this.orderBys.Count);
-        foreach (var (selector, isDescending) in this.orderBys)
-        {
-            var jsonPath = IndexExpressionHelper.ResolveJsonPath(selector, this.executor.JsonOptions, typeInfo);
-            var direction = isDescending ? "DESC" : "ASC";
-            parts.Add($"{provider.JsonExtract("Data", jsonPath)} {direction}");
-        }
-        return " ORDER BY " + string.Join(", ", parts);
+        var (clause, parameters) = this.buildOrderBy();
+        if (clause == "" && paginationClause != "")
+            clause = " ORDER BY (SELECT NULL)";
+        return (clause, parameters);
     }
 
     static bool ContainsSqlAggregates(Expression body)

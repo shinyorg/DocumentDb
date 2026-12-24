@@ -151,14 +151,18 @@ public partial class AzureTableDocumentStore
         }
 
         var pending = new List<PlannedAction>();
+        long pendingBytes = 0;
         foreach (var group in groups)
         {
-            if (pending.Count + group.Count > TransactionChunkSize)
+            var groupBytes = group.Sum(a => EstimatePayloadBytes(a.Action.Entity as TableEntity ?? new TableEntity()));
+            if (pending.Count > 0 && (pending.Count + group.Count > TransactionChunkSize || pendingBytes + groupBytes > MaxTransactionPayloadBytes))
             {
                 await SubmitAsync(table, typeName, pending, ct).ConfigureAwait(false);
                 pending = new List<PlannedAction>();
+                pendingBytes = 0;
             }
             pending.AddRange(group);
+            pendingBytes += groupBytes;
         }
         if (pending.Count > 0)
             await SubmitAsync(table, typeName, pending, ct).ConfigureAwait(false);

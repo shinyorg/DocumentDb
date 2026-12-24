@@ -44,7 +44,25 @@ public interface IDatabaseProvider
         => $"ALTER TABLE {QuoteTable(tableName)} ADD COLUMN TenantId TEXT;";
 
     string BuildCreateTenantIndexSql(string tableName)
-        => $"CREATE INDEX IF NOT EXISTS IX_{tableName}_TenantId ON {QuoteTable(tableName)} (TenantId, TypeName);";
+        => $"CREATE INDEX IF NOT EXISTS {IndexName("IX_", tableName, "_TenantId")} ON {QuoteTable(tableName)} (TenantId, TypeName);";
+
+    /// <summary>
+    /// Builds an index identifier from a table name that is valid unquoted on every engine: characters other than
+    /// letters, digits and <c>_</c> become <c>_</c>, and a name longer than 63 characters (PostgreSQL's identifier
+    /// limit, which silently truncates and so can make two long names collide) is cut short and suffixed with a hash
+    /// of the full name, so distinct indexes keep distinct names.
+    /// </summary>
+    static string IndexName(string prefix, string tableName, string suffix)
+    {
+        const int maxLength = 63;
+        var full = prefix + tableName + suffix;
+        var sanitized = SanitizeTypeSuffix(full);
+        if (sanitized.Length <= maxLength)
+            return sanitized;
+
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(full)), 0, 4).ToLowerInvariant();
+        return sanitized[..(maxLength - hash.Length - 1)] + "_" + hash;
+    }
 
     // CRUD SQL builders
     string BuildInsertSql(string tableName);
@@ -347,6 +365,13 @@ public interface IDatabaseProvider
     string JsonNullCheck(string column, string jsonPath, bool isNull);
 
     /// <summary>
+    /// An exact test that the string at <paramref name="jsonPath"/> is (or, with <paramref name="isEmpty"/> false, is
+    /// not) the empty string, for engines where a plain comparison with <c>''</c> cannot work — Oracle binds and
+    /// extracts <c>''</c> as NULL. Return null (the default) to emit the ordinary comparison.
+    /// </summary>
+    string? JsonEmptyStringCheck(string column, string jsonPath, bool isEmpty) => null;
+
+    /// <summary>
     /// A predicate that is true when the JSON value at <paramref name="jsonPath"/> is of <paramref name="kind"/> —
     /// <see cref="System.Text.Json.JsonValueKind.String"/>, <c>Number</c>, <c>True</c> (meaning any boolean), <c>Object</c>
     /// or <c>Array</c>. Used to test which case a C# union holds (<c>x.Ref.Value is int</c>). The default throws, so a
@@ -522,8 +547,8 @@ public interface IDatabaseProvider
         var h = QuoteTable(HistoryTableName(tableName));
         return new[]
         {
-            $"CREATE INDEX idx_{tableName}_history_time ON {h} (TypeName, ValidFrom, ValidTo)",
-            $"CREATE INDEX idx_{tableName}_history_actor ON {h} (TypeName, Actor)"
+            $"CREATE INDEX {IndexName("idx_", tableName, "_history_time")} ON {h} (TypeName, ValidFrom, ValidTo)",
+            $"CREATE INDEX {IndexName("idx_", tableName, "_history_actor")} ON {h} (TypeName, Actor)"
         };
     }
 

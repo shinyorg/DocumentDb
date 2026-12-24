@@ -62,13 +62,21 @@ public static class ServiceCollectionExtensions
         if (options.DatabaseProvider == null)
             throw new ArgumentException("DatabaseProvider must be set.", nameof(configure));
 
-        services.AddSingleton<IDocumentStore>(sp =>
-        {
-            options.TenantIdAccessor = () => (DocumentOperationScope.CurrentServices ?? sp).GetRequiredService<ITenantResolver>().GetCurrentTenant();
-            return new DocumentStore(options, sp);
-        });
+        // The options singleton and the store share one instance; whichever is resolved first binds the tenant
+        // accessor to the root provider (re-binding is equivalent), so both see the same tenant-aware options.
+        services.AddSingleton(sp => BindTenantAccessor(options, sp));
+        services.AddSingleton<IDocumentStore>(sp => new DocumentStore(BindTenantAccessor(options, sp), sp));
+        // The session factory is universally safe (MAUI/desktop/background + ASP.NET) — same as the single-tenant overload.
+        services.TryAddSingleton<IDocumentSessionFactory>(
+            sp => new DocumentSessionFactory(sp, sp.GetRequiredService<IServiceScopeFactory>()));
 
         return services;
+    }
+
+    static DocumentStoreOptions BindTenantAccessor(DocumentStoreOptions options, IServiceProvider sp)
+    {
+        options.TenantIdAccessor = () => (DocumentOperationScope.CurrentServices ?? sp).GetRequiredService<ITenantResolver>().GetCurrentTenant();
+        return options;
     }
 
     public static IServiceCollection AddDocumentStore(this IServiceCollection services, string name, Action<DocumentStoreOptions> configure)

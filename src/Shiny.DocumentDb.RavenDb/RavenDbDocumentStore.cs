@@ -27,6 +27,11 @@ namespace Shiny.DocumentDb.RavenDb;
 /// model). Reads and writes by id are ACID; optimistic concurrency is enforced with the mapped version field
 /// backed by RavenDB change vectors.
 /// </para>
+/// <para>
+/// RavenDB document ids are case-insensitive, so two logical ids that differ only in case (<c>"abc"</c> and
+/// <c>"ABC"</c>) address the same document: the second insert fails as a duplicate and a read by either id returns
+/// it. Use ids whose identity does not rely on letter case.
+/// </para>
 /// </summary>
 public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore, IDocumentMaintenance, IObservableDocumentStore, IUnitOfWorkEngine, IDisposable
 {
@@ -588,23 +593,85 @@ public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore
         var typeName = this.ResolveTypeName<T>();
         var ravenId = RavenDbDocument.RavenId(typeName, resolvedId);
 
+        this.Log($"RavenDB SET PROPERTY {typeName}/{resolvedId} Path={jsonPath}");
+        var written = await this.MutateStoredAsync(
+            ravenId,
+            typeName,
+            resolvedId,
+            wrapper => this.StoredPassesFilters<T>(wrapper, typeInfo),
+            body => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(body, jsonPath, value, this.jsonOptions),
+            typeInfo,
+            cancellationToken).ConfigureAwait(false);
+        if (written)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return written;
+    }
+
+    const int MaxMutateAttempts = 16;
+
+    enum MutateOutcome { Written, Skipped, Conflict }
+
+    // A short randomized pause before re-running a conflicted write, so writers that collided don't collide again in
+    // lockstep.
+    static Task ConflictBackoffAsync(int attempt, CancellationToken ct)
+        => Task.Delay(Random.Shared.Next(1, 10 * Math.Min(attempt, 8)), ct);
+
+    // Read-modify-write of one stored body under the loaded change vector: a concurrent write between the load and
+    // the save fails the save, and the mutation is re-applied to the new body — so no update is lost. Returns false
+    // when the document is missing or not eligible.
+    async Task<bool> MutateStoredAsync<T>(
+        string ravenId,
+        string typeName,
+        string resolvedId,
+        Func<RavenDbDocument, bool> eligible,
+        Action<JsonObject> mutate,
+        JsonTypeInfo<T>? typeInfo,
+        CancellationToken cancellationToken) where T : class
+    {
+        for (var attempt = 1; attempt <= MaxMutateAttempts; attempt++)
+        {
+            var outcome = await this.TryMutateOnceAsync(ravenId, typeName, resolvedId, eligible, mutate, typeInfo, cancellationToken).ConfigureAwait(false);
+            if (outcome != MutateOutcome.Conflict)
+                return outcome == MutateOutcome.Written;
+            await ConflictBackoffAsync(attempt, cancellationToken).ConfigureAwait(false);
+        }
+        throw new ConcurrencyException(typeName, resolvedId, 0);
+    }
+
+    async Task<MutateOutcome> TryMutateOnceAsync<T>(
+        string ravenId,
+        string typeName,
+        string resolvedId,
+        Func<RavenDbDocument, bool> eligible,
+        Action<JsonObject> mutate,
+        JsonTypeInfo<T>? typeInfo,
+        CancellationToken cancellationToken) where T : class
+    {
         using var session = this.NewRavenSession();
+        EnableOptimisticConcurrency(session);
         var wrapper = await session.LoadAsync<RavenDbDocument>(ravenId, cancellationToken).ConfigureAwait(false);
-        if (wrapper == null || !this.StoredPassesFilters<T>(wrapper, typeInfo))
-            return false;
+        if (wrapper == null || !eligible(wrapper))
+            return MutateOutcome.Skipped;
 
         var node = JsonNode.Parse(wrapper.DataJson)!.AsObject();
-        Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
+        mutate(node);
         var updatedJson = node.ToJsonString();
         var (added, removed) = UniqueChanges(this.StoredUniqueEntries(typeName, wrapper.DataJson, typeInfo), this.StoredUniqueEntries(typeName, updatedJson, typeInfo));
         var claims = await this.ClaimUniqueAsync(added, typeName, resolvedId, typeInfo, cancellationToken).ConfigureAwait(false);
         wrapper.DataJson = updatedJson;
         wrapper.UpdatedAt = DateTime.UtcNow;
 
-        this.Log($"RavenDB SET PROPERTY {typeName}/{resolvedId} Path={jsonPath}");
-        await this.SaveClaimedAsync(session, claims, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await this.SaveClaimedAsync(session, claims, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RavenConcurrencyException)
+        {
+            // SaveClaimedAsync already gave back this attempt's fresh claims.
+            return MutateOutcome.Conflict;
+        }
         await this.ReleaseUniqueAsync(removed, ravenId).ConfigureAwait(false);
-        return true;
+        return MutateOutcome.Written;
     }
 
     public Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -618,23 +685,18 @@ public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore
         var typeName = this.ResolveTypeName<T>();
         var ravenId = RavenDbDocument.RavenId(typeName, resolvedId);
 
-        using var session = this.NewRavenSession();
-        var wrapper = await session.LoadAsync<RavenDbDocument>(ravenId, cancellationToken).ConfigureAwait(false);
-        if (wrapper == null || !this.StoredPassesFilters<T>(wrapper, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse(wrapper.DataJson)!.AsObject();
-        RemoveNestedProperty(node, jsonPath);
-        var updatedJson = node.ToJsonString();
-        var (added, removed) = UniqueChanges(this.StoredUniqueEntries(typeName, wrapper.DataJson, typeInfo), this.StoredUniqueEntries(typeName, updatedJson, typeInfo));
-        var claims = await this.ClaimUniqueAsync(added, typeName, resolvedId, typeInfo, cancellationToken).ConfigureAwait(false);
-        wrapper.DataJson = updatedJson;
-        wrapper.UpdatedAt = DateTime.UtcNow;
-
         this.Log($"RavenDB REMOVE PROPERTY {typeName}/{resolvedId} Path={jsonPath}");
-        await this.SaveClaimedAsync(session, claims, cancellationToken).ConfigureAwait(false);
-        await this.ReleaseUniqueAsync(removed, ravenId).ConfigureAwait(false);
-        return true;
+        var written = await this.MutateStoredAsync(
+            ravenId,
+            typeName,
+            resolvedId,
+            wrapper => this.StoredPassesFilters<T>(wrapper, typeInfo),
+            body => RemoveNestedProperty(body, jsonPath),
+            typeInfo,
+            cancellationToken).ConfigureAwait(false);
+        if (written)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return written;
     }
 
     public Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -897,18 +959,35 @@ public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore
         if (matchedIds.Count == 0)
             return 0;
 
-        var now = DateTime.UtcNow;
+        for (var attempt = 1; attempt <= MaxMutateAttempts; attempt++)
+        {
+            var updated = await this.TryUpdateMatchedAsync(matchedIds, predicate, jsonPath, value, typeName, typeInfo, ct).ConfigureAwait(false);
+            if (updated is { } count)
+                return count;
+            await ConflictBackoffAsync(attempt, ct).ConfigureAwait(false);
+        }
+        throw new ConcurrencyException(typeName, "(update by query)", 0);
+    }
 
+    // One attempt at rewriting every matched document in a single session. Each body is loaded under its change vector
+    // and the predicate is re-checked against it, so a document changed since the scan is updated from its current
+    // state (or skipped when it no longer matches); a concurrent write during the save fails the whole attempt (null),
+    // which then re-runs. One claim set covers every document, so setting two of them to the same unique value
+    // conflicts and a conflict anywhere gives back every claim before anything is saved.
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Value serialization uses reflection when type is unknown.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Value serialization uses reflection when type is unknown.")]
+    async Task<int?> TryUpdateMatchedAsync<T>(List<string> matchedIds, Func<T, bool> predicate, string jsonPath, object? value, string typeName, JsonTypeInfo<T>? typeInfo, CancellationToken ct) where T : class
+    {
+        var now = DateTime.UtcNow;
         using var session = this.NewRavenSession();
+        EnableOptimisticConcurrency(session);
         var count = 0;
-        // One claim set for every matched document, so setting two of them to the same value conflicts and a
-        // conflict anywhere gives back every claim before anything is saved.
         var claims = new UniqueClaims();
         var released = new List<(string Key, string Owner)>();
         foreach (var rid in matchedIds)
         {
             var wrapper = await session.LoadAsync<RavenDbDocument>(rid, ct).ConfigureAwait(false);
-            if (wrapper != null)
+            if (wrapper != null && this.MaterializeWrapper(wrapper, typeInfo) is { } current && predicate(current))
             {
                 var node = JsonNode.Parse(wrapper.DataJson)!.AsObject();
                 Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
@@ -921,7 +1000,15 @@ public partial class RavenDbDocumentStore : DocumentProviderBase, IDocumentStore
                 count++;
             }
         }
-        await this.SaveClaimedAsync(session, claims, ct).ConfigureAwait(false);
+
+        try
+        {
+            await this.SaveClaimedAsync(session, claims, ct).ConfigureAwait(false);
+        }
+        catch (RavenConcurrencyException)
+        {
+            return null;
+        }
         await this.ReleaseUniqueAsync(released).ConfigureAwait(false);
         return count;
     }

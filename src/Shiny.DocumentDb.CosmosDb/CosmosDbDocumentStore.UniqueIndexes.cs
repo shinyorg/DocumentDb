@@ -45,8 +45,8 @@ public partial class CosmosDbDocumentStore
 
     /// <summary>
     /// Read → rewrite → replace for one stored document — the shared body of SetProperty, RemoveProperty and a query's
-    /// ExecuteUpdate. Returns false when the document is missing or <paramref name="admit"/> rejects it. With unique
-    /// indexes the replace is If-Match-guarded and claims its new keys in the same batch, re-reading when a concurrent
+    /// ExecuteUpdate. Returns false when the document is missing or <paramref name="admit"/> rejects it. The replace is
+    /// If-Match-guarded (and with unique indexes claims its new keys in the same batch), re-reading when a concurrent
     /// write lands in between.
     /// </summary>
     internal Task<bool> RewriteDataAsync<T>(
@@ -90,10 +90,16 @@ public partial class CosmosDbDocumentStore
                 return true;
             }
 
+            // If-Match the read: a concurrent write in between fails the replace (412) and the rewrite is redone on the
+            // new body instead of overwriting it.
             try
             {
-                await container.ReplaceItemAsync(doc, id, pk, cancellationToken: ct).ConfigureAwait(false);
+                await container.ReplaceItemAsync(doc, id, pk, new ItemRequestOptions { IfMatchEtag = response.ETag }, ct).ConfigureAwait(false);
                 return true;
+            }
+            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+                throw new DocumentChangedException();
             }
             catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
@@ -413,7 +419,7 @@ public partial class CosmosDbDocumentStore
             }
             catch (DocumentChangedException ex) when (tries >= MaxUniqueWriteAttempts)
             {
-                throw new InvalidOperationException("The document kept changing concurrently while a unique-index write was being applied. Retry the write.", ex);
+                throw new InvalidOperationException("The document kept changing concurrently while the write was being applied. Retry the write.", ex);
             }
             catch (DocumentChangedException)
             {

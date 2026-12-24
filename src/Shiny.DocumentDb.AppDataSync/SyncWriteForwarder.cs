@@ -15,6 +15,11 @@ namespace Shiny.DocumentDb.AppDataSync;
 /// builds no context and never invokes this forwarder — that is the loop guard. Temporal-driven
 /// writes are likewise skipped.
 /// </para>
+/// <para>
+/// The enqueue is deferred with <see cref="DocumentWriteContext.OnCommitted"/>: inside a unit of work or
+/// transaction it runs only after the outermost commit and is dropped on rollback, so a rolled-back write is
+/// never pushed. Without a pending transaction it runs as soon as the write lands.
+/// </para>
 /// </summary>
 public sealed class SyncWriteForwarder(
     SyncDocumentRegistry registry,
@@ -52,7 +57,15 @@ public sealed class SyncWriteForwarder(
         if (entity == null)
         {
             if (verb != SyncVerb.Delete)
+            {
+                // A write that reached the pipeline without a materialized document (e.g. a partial
+                // property write) cannot be queued — say so rather than silently desyncing.
+                logger.LogWarning(
+                    "Sync {Verb} on '{Type}' id '{Id}' carried no document; the outbox entry was skipped.",
+                    verb, ctx.DocumentType.FullName, SyncIdentityBridge.FromWriteContext(ctx)
+                );
                 return;
+            }
 
             var id = SyncIdentityBridge.FromWriteContext(ctx);
             if (id == null)
@@ -69,20 +82,24 @@ public sealed class SyncWriteForwarder(
             }
         }
 
-        try
+        var queued = entity;
+        await ctx.OnCommitted(async _ =>
         {
-            await registration.Queue(this.Manager, verb, entity).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            // Eventual-consistency: a failed enqueue must not roll back a committed local write.
-            // A reconciliation pull re-converges the local store with the server.
-            logger.LogError(
-                ex,
-                "Failed to enqueue sync operation {Verb} for '{Type}' id '{Id}'",
-                verb, ctx.DocumentType.FullName, SyncIdentityBridge.FromWriteContext(ctx)
-            );
-        }
+            try
+            {
+                await registration.Queue(this.Manager, verb, queued).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Eventual-consistency: a failed enqueue must not fail the (already committed) local write.
+                // A reconciliation pull re-converges the local store with the server.
+                logger.LogError(
+                    ex,
+                    "Failed to enqueue sync operation {Verb} for '{Type}' id '{Id}'",
+                    verb, ctx.DocumentType.FullName, SyncIdentityBridge.FromWriteContext(ctx)
+                );
+            }
+        }, ct).ConfigureAwait(false);
     }
 
 

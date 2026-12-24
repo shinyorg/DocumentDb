@@ -53,12 +53,12 @@ public partial class IndexedDbDocumentStore
         var data = providedJson;
         if (data == null && operation != TemporalOperation.Removed)
         {
-            var mainJson = await IndexedDbJsInterop.Get(this.ResolveStoreName<T>(), $"{typeName}:{id}");
+            var mainJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, this.ResolveStoreName<T>(), $"{typeName}:{id}");
             if (mainJson != null)
                 data = JsonSerializer.Deserialize(mainJson, IndexedDbInteropJsonContext.Default.DocumentRecord)!.Data;
         }
 
-        var existing = DeserializeHistory(await IndexedDbJsInterop.GetAllByTypeName(histStore, typeName))
+        var existing = DeserializeHistory(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, histStore, typeName))
             .Where(r => r.Id == id)
             .ToList();
 
@@ -70,7 +70,7 @@ public partial class IndexedDbDocumentStore
         foreach (var open in existing.Where(r => r.ValidTo == null))
         {
             open.ValidTo = nowStr;
-            await IndexedDbJsInterop.Put(histStore, SerializeHistory(open));
+            await IndexedDbJsInterop.Put(this.options.DatabaseName, histStore, SerializeHistory(open));
         }
 
         var nextVersion = existing.Select(r => r.Version).DefaultIfEmpty(0L).Max() + 1;
@@ -86,7 +86,7 @@ public partial class IndexedDbDocumentStore
             Actor = actor,
             Data = data
         };
-        await IndexedDbJsInterop.Put(histStore, SerializeHistory(newRecord));
+        await IndexedDbJsInterop.Put(this.options.DatabaseName, histStore, SerializeHistory(newRecord));
 
         if (mapping.Retention == null && mapping.MaxVersions == null)
             return;
@@ -104,7 +104,7 @@ public partial class IndexedDbDocumentStore
 
         var keys = toDelete.Distinct().Select(v => $"{typeName}:{id}:{v}").ToArray();
         if (keys.Length > 0)
-            await IndexedDbJsInterop.BatchDelete(histStore, keys);
+            await IndexedDbJsInterop.BatchDelete(this.options.DatabaseName, histStore, keys);
     }
 
     static HistoryEntry ToEntry(HistoryRecord r) => new()
@@ -126,7 +126,7 @@ public partial class IndexedDbDocumentStore
     {
         await this.EnsureModuleAsync();
         var histStore = this.ResolveHistoryStoreName<T>();
-        return DeserializeHistory(await IndexedDbJsInterop.GetAllByTypeName(histStore, typeName))
+        return DeserializeHistory(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, histStore, typeName))
             .Where(r => r.Id == id)
             .Select(ToEntry)
             .ToList();
@@ -136,7 +136,7 @@ public partial class IndexedDbDocumentStore
     {
         await this.EnsureModuleAsync();
         var histStore = this.ResolveHistoryStoreName<T>();
-        return DeserializeHistory(await IndexedDbJsInterop.GetAllByTypeName(histStore, typeName))
+        return DeserializeHistory(await IndexedDbJsInterop.GetAllByTypeName(this.options.DatabaseName, histStore, typeName))
             .Select(ToEntry)
             .ToList();
     }
@@ -145,7 +145,7 @@ public partial class IndexedDbDocumentStore
     {
         await this.EnsureModuleAsync();
         var histStore = this.ResolveHistoryStoreName<T>();
-        var json = await IndexedDbJsInterop.Get(histStore, $"{typeName}:{id}:{version}");
+        var json = await IndexedDbJsInterop.Get(this.options.DatabaseName, histStore, $"{typeName}:{id}:{version}");
         if (json == null)
             return null;
         return JsonSerializer.Deserialize(json, IndexedDbInteropJsonContext.Default.HistoryRecord)!.Data;

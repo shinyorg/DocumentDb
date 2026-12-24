@@ -13,13 +13,16 @@ namespace Shiny.DocumentDb.Redis;
 // feed and backup export never see them.
 public partial class RedisDocumentStore
 {
-    enum RedisWriteGuard { None, MustNotExist, Version }
+    // Match: the write lands only if the stored envelope is still byte-for-byte the one the caller read — the
+    // optimistic guard for read-modify-write paths (SetProperty, RemoveProperty, set-by-query).
+    enum RedisWriteGuard { None, MustNotExist, Version, Match }
 
     readonly ConcurrentDictionary<string, IReadOnlyList<UniqueIndexMapping>> uniqueIndexesByType = new(StringComparer.Ordinal);
 
     // KEYS: [1] document, [2..claims+1] reservations to claim, [claims+2..] reservations to release.
-    // ARGV: [1] owner id, [2] envelope, [3] guard (none|nx|cas), [4] expected version as "[N]", [5] claim count.
-    // Returns 1 written, -1 not found, 0 version conflict, -2 already exists, -100-i conflict on claim i (0-based).
+    // ARGV: [1] owner id, [2] envelope, [3] guard (none|nx|cas|match), [4] expected version as "[N]", [5] claim count,
+    // [6] the envelope JSON the caller read (match guard only).
+    // Returns 1 written, -1 not found, 0 version/content conflict, -2 already exists, -100-i conflict on claim i (0-based).
     const string WriteScript = @"
 local claims = tonumber(ARGV[5])
 if ARGV[3] == 'nx' then
@@ -27,6 +30,10 @@ if ARGV[3] == 'nx' then
 elseif ARGV[3] == 'cas' then
   if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
   if redis.call('JSON.GET', KEYS[1], '$.version') ~= ARGV[4] then return 0 end
+elseif ARGV[3] == 'match' then
+  local current = redis.call('JSON.GET', KEYS[1])
+  if not current then return -1 end
+  if current ~= ARGV[6] then return 0 end
 end
 for i = 2, claims + 1 do
   local owner = redis.call('GET', KEYS[i])
@@ -99,9 +106,10 @@ return 1";
     /// <summary>
     /// Writes a document envelope while claiming <paramref name="after"/> and releasing what <paramref name="before"/>
     /// held that <paramref name="after"/> does not. Without entries on either side it is exactly the plain write the
-    /// guard calls for.
+    /// guard calls for. Returns false only under <see cref="RedisWriteGuard.Match"/>, when the stored envelope is gone
+    /// or no longer the <paramref name="expectedEnvelope"/> the caller read — the caller re-reads and retries.
     /// </summary>
-    async Task PersistAsync(
+    async Task<bool> PersistAsync(
         string key,
         string envelope,
         string typeName,
@@ -110,22 +118,23 @@ return 1";
         int? expectedVersion,
         IReadOnlyList<UniqueIndexEntry> before,
         IReadOnlyList<UniqueIndexEntry> after,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? expectedEnvelope = null)
     {
-        if (before.Count == 0 && after.Count == 0)
+        if (before.Count == 0 && after.Count == 0 && guard != RedisWriteGuard.Match)
         {
             switch (guard)
             {
                 case RedisWriteGuard.MustNotExist:
                     if (!await this.SetJsonIfNotExistsAsync(key, envelope).ConfigureAwait(false))
                         throw new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.");
-                    return;
+                    return true;
                 case RedisWriteGuard.Version:
                     await this.WriteWithVersionGuardAsync(key, envelope, typeName, id, expectedVersion, ct).ConfigureAwait(false);
-                    return;
+                    return true;
                 default:
                     await this.SetJsonAsync(key, envelope).ConfigureAwait(false);
-                    return;
+                    return true;
             }
         }
 
@@ -143,18 +152,21 @@ return 1";
         {
             id,
             envelope,
-            guard switch { RedisWriteGuard.MustNotExist => "nx", RedisWriteGuard.Version => "cas", _ => "none" },
+            guard switch { RedisWriteGuard.MustNotExist => "nx", RedisWriteGuard.Version => "cas", RedisWriteGuard.Match => "match", _ => "none" },
             expectedVersion is { } v ? $"[{v.ToString(CultureInfo.InvariantCulture)}]" : "",
-            after.Count
+            after.Count,
+            expectedEnvelope ?? ""
         };
 
         for (var attempt = 1; ; attempt++)
         {
             var code = (long)await this.db.ScriptEvaluateAsync(WriteScript, keys, args).ConfigureAwait(false);
+            if (guard == RedisWriteGuard.Match && code is -1 or 0)
+                return false;
             switch (code)
             {
                 case 1:
-                    return;
+                    return true;
                 case -1:
                     throw new InvalidOperationException($"No document of type '{typeName}' with Id '{id}' was found to update.");
                 case 0:

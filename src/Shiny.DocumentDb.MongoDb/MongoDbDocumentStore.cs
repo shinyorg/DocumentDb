@@ -40,7 +40,8 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
     readonly JsonSerializerOptions jsonOptions;
     readonly IdAccessorCache idCache;
     Action<string>? logging;
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> ftsIndexed = new();
+    // Collection full name → the text-index field set already ensured on it by this store.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> ftsIndexed = new();
 
     /// <summary>Constructs the store and wires DI-registered interceptors from <paramref name="serviceProvider"/>
     /// (so container-registered <see cref="IDocumentInterceptor"/>s fire alongside options-registered ones, and a
@@ -189,7 +190,7 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
 
     static string CompositeId(string typeName, string id) => $"{typeName}:{id}";
 
-    string GenerateId<T>(IdAccessor<T> accessor, string typeName) where T : class
+    async Task<string> GenerateIdAsync<T>(IdAccessor<T> accessor, string typeName, CancellationToken ct) where T : class
     {
         switch (accessor.Kind)
         {
@@ -203,7 +204,7 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
             case IdKind.Long:
                 var collection = this.GetCollection<T>();
                 var filter = Builders<BsonDocument>.Filter.Eq(MongoFields.TypeName, typeName);
-                var cursor = collection.Find(filter).Project(Builders<BsonDocument>.Projection.Include(MongoFields.DocId)).ToList();
+                var cursor = await collection.Find(filter).Project(Builders<BsonDocument>.Projection.Include(MongoFields.DocId)).ToListAsync(ct).ConfigureAwait(false);
                 long max = 0;
                 foreach (var doc in cursor)
                 {
@@ -270,31 +271,57 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
         var accessor = write.Accessor;
         document = write.Doc;
 
-        var id = this.ResolveInsertId(write, accessor => this.GenerateId(accessor, typeName));
-
-        versionMapping?.SetVersion(document, 1);
+        // An int / long id the store generates is max + 1, which a concurrent insert can take first — the insert is
+        // then retried with a fresh id. A caller-supplied id that already exists is an error.
+        var generated = accessor.IsDefaultId(document) && accessor.Kind is IdKind.Int or IdKind.Long;
+        var id = await this.ResolveInsertIdAsync(write, accessor => this.GenerateIdAsync(accessor, typeName, cancellationToken)).ConfigureAwait(false);
         var preparedBlobs = this.PrepareBlobs(document);
-        var json = Serialize(document, typeInfo, this.jsonOptions);
-        var now = MetadataSupport.UtcNowMilliseconds();
-        var envelope = BuildEnvelope(id, typeName, json, now.UtcDateTime);
         var collection = this.GetCollection<T>();
-
         await this.EnsureUniqueIndexesAsync<T>(collection).ConfigureAwait(false);
-        this.Log($"MongoDB INSERT into {this.ResolveCollectionName<T>()} Id={id}");
-        await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
-        try
+        var now = MetadataSupport.UtcNowMilliseconds();
+
+        string json;
+        for (var attempt = 0; ; attempt++)
         {
-            await collection.InsertOneAsync(envelope, cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
-        {
-            throw (Exception?)this.MatchUniqueViolation<T>(ex, typeName, id)
-                ?? new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.", ex);
+            versionMapping?.SetVersion(document, 1);
+            json = Serialize(document, typeInfo, this.jsonOptions);
+            var envelope = BuildEnvelope(id, typeName, json, now.UtcDateTime);
+
+            this.Log($"MongoDB INSERT into {this.ResolveCollectionName<T>()} Id={id}");
+            // Blobs go first (a crash orphans bytes, never dangles metadata) — except under a store-generated id, which
+            // is only known to be this document's once the insert lands; writing first could overwrite the blobs of
+            // the concurrent document that took the same max + 1.
+            if (!generated)
+                await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await collection.InsertOneAsync(envelope, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (generated)
+                    await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+            {
+                var unique = this.MatchUniqueViolation<T>(ex, typeName, id);
+                if (unique != null)
+                    throw unique;
+                if (!generated || attempt >= AutoIdMaxAttempts)
+                    throw new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.", ex);
+
+                id = await this.GenerateIdAsync(accessor, typeName, cancellationToken).ConfigureAwait(false);
+                accessor.SetId(document, id);
+            }
         }
         this.StampWritten(document, typeInfo, now, now);
         await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Inserted, json, cancellationToken).ConfigureAwait(false);
         await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(document) ?? 1, cancellationToken).ConfigureAwait(false);
     }
+
+    // Retries an int / long auto-id insert gets when a concurrent writer claimed the same max + 1.
+    const int AutoIdMaxAttempts = 16;
+
+    // Upper bound on read-merge-write retries when concurrent writers keep changing a document under an upsert.
+    const int UpsertMaxAttempts = 16;
 
     public Task<int> BatchInsert<T>(IEnumerable<T> documents, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("batch_insert", typeof(T).Name, () => this.BatchInsertImpl(documents, jsonTypeInfo, cancellationToken), r => r);
@@ -308,6 +335,16 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
         var collection = this.GetCollection<T>();
 
         var docList = documents as IReadOnlyList<T> ?? documents.ToList();
+        if (docList.Count == 0)
+            return 0;
+
+        // Blob sidecars are written per document (with the single Insert's ordering and id-collision handling).
+        if (this.BlobMappings<T>().Count > 0)
+        {
+            foreach (var document in docList)
+                await this.Insert(document, typeInfo, cancellationToken).ConfigureAwait(false);
+            return docList.Count;
+        }
 
         // Per-doc BeforeWrite (before serialization).
         DocumentWriteContext[]? ctxs = null;
@@ -318,67 +355,77 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
             docList = mutable;
         }
 
-        var envelopes = new List<BsonDocument>();
-        var history = new List<(string id, string json)>();
-        long nextInt = -1;
+        if (accessor.Kind == IdKind.String && docList.Any(d => accessor.IsDefaultId(d)))
+            throw new InvalidOperationException(
+                $"Insert requires a non-empty string Id on '{typeof(T).Name}'.");
+
+        // Which documents get a store-generated int / long id — those are regenerated if a concurrent insert takes them.
+        var generated = docList.Select(d => accessor.Kind is IdKind.Int or IdKind.Long && accessor.IsDefaultId(d)).ToArray();
+        var envelopes = new BsonDocument[docList.Count];
+        var history = new (string id, string json)[docList.Count];
         var now = MetadataSupport.UtcNowMilliseconds();
 
-        foreach (var document in docList)
+        async Task AssignAsync(int from)
         {
-            string id;
-            if (accessor.IsDefaultId(document))
+            long nextInt = -1;
+            for (var i = from; i < docList.Count; i++)
             {
-                if (accessor.Kind == IdKind.String)
-                    throw new InvalidOperationException(
-                        $"Insert requires a non-empty string Id on '{typeof(T).Name}'.");
-
-                if (accessor.Kind is IdKind.Int or IdKind.Long)
+                var document = docList[i];
+                string id;
+                if (generated[i])
                 {
-                    if (nextInt < 0)
-                    {
-                        var seed = this.GenerateId(accessor, typeName);
-                        nextInt = long.Parse(seed, CultureInfo.InvariantCulture);
-                    }
-                    else
-                    {
-                        nextInt++;
-                    }
+                    nextInt = nextInt < 0
+                        ? long.Parse(await this.GenerateIdAsync(accessor, typeName, cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture)
+                        : nextInt + 1;
                     id = nextInt.ToString(CultureInfo.InvariantCulture);
+                    accessor.SetId(document, id);
+                }
+                else if (accessor.IsDefaultId(document))
+                {
+                    id = await this.GenerateIdAsync(accessor, typeName, cancellationToken).ConfigureAwait(false);
+                    accessor.SetId(document, id);
                 }
                 else
                 {
-                    id = this.GenerateId(accessor, typeName);
+                    id = accessor.GetIdAsString(document);
                 }
-                accessor.SetId(document, id);
-            }
-            else
-            {
-                id = accessor.GetIdAsString(document);
-            }
 
-            versionMapping?.SetVersion(document, 1);
-            var json = Serialize(document, typeInfo, this.jsonOptions);
-            envelopes.Add(BuildEnvelope(id, typeName, json, now.UtcDateTime));
-            history.Add((id, json));
+                versionMapping?.SetVersion(document, 1);
+                var json = Serialize(document, typeInfo, this.jsonOptions);
+                envelopes[i] = BuildEnvelope(id, typeName, json, now.UtcDateTime);
+                history[i] = (id, json);
+            }
         }
 
-        if (envelopes.Count == 0)
-            return 0;
-
-        this.Log($"MongoDB BATCH INSERT {envelopes.Count} docs into {this.ResolveCollectionName<T>()}");
+        await AssignAsync(0).ConfigureAwait(false);
+        this.Log($"MongoDB BATCH INSERT {envelopes.Length} docs into {this.ResolveCollectionName<T>()}");
 
         await this.EnsureUniqueIndexesAsync<T>(collection).ConfigureAwait(false);
-        try
+        var start = 0;
+        for (var attempt = 0; ; attempt++)
         {
-            await collection.InsertManyAsync(envelopes, new InsertManyOptions { IsOrdered = true }, cancellationToken).ConfigureAwait(false);
-        }
-        catch (MongoBulkWriteException ex) when (ex.WriteErrors.Any(e => e.Category == ServerErrorCategory.DuplicateKey))
-        {
-            throw (Exception?)this.MatchUniqueViolation<T>(ex, typeName, null)
-                ?? new InvalidOperationException($"A document of type '{typeName}' has a duplicate Id in the batch.", ex);
+            try
+            {
+                await collection.InsertManyAsync(envelopes.Skip(start), new InsertManyOptions { IsOrdered = true }, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+            catch (MongoBulkWriteException ex) when (ex.WriteErrors.Any(e => e.Category == ServerErrorCategory.DuplicateKey))
+            {
+                var unique = this.MatchUniqueViolation<T>(ex, typeName, null);
+                if (unique != null)
+                    throw unique;
+
+                // Ordered: everything before the failing document landed. Only a store-generated id that a concurrent
+                // insert took first is retried — regenerated from there on; anything else is a real duplicate.
+                var failed = start + ex.WriteErrors.Min(e => e.Index);
+                if (!generated[failed] || attempt >= AutoIdMaxAttempts)
+                    throw new InvalidOperationException($"A document of type '{typeName}' has a duplicate Id in the batch.", ex);
+                await AssignAsync(failed).ConfigureAwait(false);
+                start = failed;
+            }
         }
 
-        for (var i = 0; i < history.Count; i++)
+        for (var i = 0; i < history.Length; i++)
         {
             this.StampWritten(docList[i], typeInfo, now, now);
             await this.AppendHistoryAsync<T>(history[i].id, typeName, TemporalOperation.Inserted, history[i].json, cancellationToken).ConfigureAwait(false);
@@ -386,7 +433,7 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
                 await this.RunAfterWriteAsync(ctxs[i], history[i].id, versionMapping?.GetVersion(docList[i]) ?? 1, cancellationToken).ConfigureAwait(false);
         }
 
-        return envelopes.Count;
+        return envelopes.Length;
     }
 
     public Task Update<T>(T document, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -476,90 +523,125 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
         var id = accessor.GetIdAsString(patch);
         var preparedBlobs = this.PrepareBlobs(patch);
         var collection = this.GetCollection<T>();
-        var compositeId = CompositeId(typeName, id);
-
-        var filter = Builders<BsonDocument>.Filter.Eq(MongoFields.Id, compositeId);
-        var existing = await collection.Find(filter).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        var now = MetadataSupport.UtcNowMilliseconds();
+        var filter = Builders<BsonDocument>.Filter.Eq(MongoFields.Id, CompositeId(typeName, id));
         await this.EnsureUniqueIndexesAsync<T>(collection).ConfigureAwait(false);
+        var callerVersion = versionMapping?.GetVersion(patch) ?? 0;
 
-        if (existing == null)
+        // Read-merge-write as a compare-and-set: the merged body replaces the stored one only while the stored body is
+        // still the one the merge was computed from, so a concurrent write makes this attempt miss and the merge is
+        // redone on the new body. A concurrent first insert of the same id collides on _id and is retried as a merge.
+        for (var attempt = 0; ; attempt++)
         {
-            versionMapping?.SetVersion(patch, 1);
-            var patchJson = Serialize(patch, typeInfo, this.jsonOptions);
-            patchJson = this.StripMergePatch<T>(patchJson);
-            var envelope = BuildEnvelope(id, typeName, patchJson, now.UtcDateTime);
-            this.Log($"MongoDB UPSERT (insert) {this.ResolveCollectionName<T>()} Id={id}");
-            await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
-            try
-            {
-                await collection.InsertOneAsync(envelope, cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            catch (MongoException ex) when (this.MatchUniqueViolation<T>(ex, typeName, id) is { } unique)
-            {
-                throw unique;
-            }
-            this.StampWritten(patch, typeInfo, now, now);
-            await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Updated, null, cancellationToken).ConfigureAwait(false);
-            await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(patch), cancellationToken).ConfigureAwait(false);
-            return;
-        }
+            versionMapping?.SetVersion(patch, callerVersion);
+            var existing = await collection.Find(filter).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            var now = MetadataSupport.UtcNowMilliseconds();
+            var written = existing == null
+                ? await this.TryUpsertInsertAsync(collection, patch, typeInfo, versionMapping, id, typeName, now, preparedBlobs, cancellationToken).ConfigureAwait(false)
+                : await this.TryUpsertMergeAsync(collection, filter, existing, patch, typeInfo, versionMapping, callerVersion, id, typeName, now, preparedBlobs, cancellationToken).ConfigureAwait(false);
 
-        var updateFilter = filter;
-        var guardVersion = 0;
-        if (versionMapping != null)
-        {
-            var expectedVersion = versionMapping.GetVersion(patch);
-            var storedVersion = ReadVersion(existing[MongoFields.Data].AsBsonDocument, versionMapping.JsonPath);
-            if (expectedVersion > 0 && storedVersion != expectedVersion)
-                throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
-            versionMapping.SetVersion(patch, storedVersion + 1);
-
-            // Only guard when the caller supplied a version to check against; a blind upsert
-            // (version 0) keeps last-write-wins. The version predicate makes the swap atomic.
-            if (expectedVersion > 0)
+            if (written)
             {
-                guardVersion = expectedVersion;
-                updateFilter = Builders<BsonDocument>.Filter.And(
-                    filter,
-                    Builders<BsonDocument>.Filter.Eq($"{MongoFields.Data}.{versionMapping.JsonPath}", expectedVersion));
+                this.StampWritten(patch, typeInfo, now, existing == null ? now : ReadBsonTimestamp(existing, MongoFields.CreatedAt));
+                await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Updated, null, cancellationToken).ConfigureAwait(false);
+                await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(patch), cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            if (attempt >= UpsertMaxAttempts)
+            {
+                versionMapping?.SetVersion(patch, callerVersion);
+                throw new InvalidOperationException(
+                    $"Document '{id}' of type '{typeName}' kept changing while it was being upserted. Retry the write.");
             }
         }
+    }
 
-        var patchJson2 = Serialize(patch, typeInfo, this.jsonOptions);
-        patchJson2 = this.StripMergePatch<T>(patchJson2);
-        var originalJson = existing[MongoFields.Data].AsBsonDocument.ToJson();
-        var merged = MergeJson(originalJson, patchJson2);
-
-        var update = Builders<BsonDocument>.Update
-            .Set(MongoFields.Data, BsonDocument.Parse(merged))
-            .Set(MongoFields.UpdatedAt, now.UtcDateTime);
-
-        this.Log($"MongoDB UPSERT (merge) {this.ResolveCollectionName<T>()} Id={id}");
-        await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, cancellationToken).ConfigureAwait(false);
-        UpdateResult result;
+    // The insert half of an upsert. False when a concurrent writer inserted the same id first (retry as a merge).
+    async Task<bool> TryUpsertInsertAsync<T>(
+        IMongoCollection<BsonDocument> collection,
+        T patch,
+        JsonTypeInfo<T>? typeInfo,
+        VersionMapping? versionMapping,
+        string id,
+        string typeName,
+        DateTimeOffset now,
+        IReadOnlyList<PreparedBlobRow> preparedBlobs,
+        CancellationToken ct) where T : class
+    {
+        versionMapping?.SetVersion(patch, 1);
+        var patchJson = this.StripMergePatch<T>(Serialize(patch, typeInfo, this.jsonOptions));
+        var envelope = BuildEnvelope(id, typeName, patchJson, now.UtcDateTime);
+        this.Log($"MongoDB UPSERT (insert) {this.ResolveCollectionName<T>()} Id={id}");
+        await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, ct).ConfigureAwait(false);
         try
         {
-            result = await collection.UpdateOneAsync(updateFilter, update, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await collection.InsertOneAsync(envelope, cancellationToken: ct).ConfigureAwait(false);
+            return true;
         }
         catch (MongoException ex) when (this.MatchUniqueViolation<T>(ex, typeName, id) is { } unique)
         {
             throw unique;
         }
-        if (guardVersion > 0 && result.MatchedCount == 0)
-            throw new ConcurrencyException(typeName, id, guardVersion);
-        this.StampWritten(patch, typeInfo, now, ReadBsonTimestamp(existing, MongoFields.CreatedAt));
-        await this.AppendHistoryAsync<T>(id, typeName, TemporalOperation.Updated, null, cancellationToken).ConfigureAwait(false);
-        await this.RunAfterWriteAsync(write.Context, id, versionMapping?.GetVersion(patch), cancellationToken).ConfigureAwait(false);
+        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+        {
+            return false;
+        }
+    }
+
+    // The merge half of an upsert, conditional on the stored body still being the one read. False when it changed.
+    async Task<bool> TryUpsertMergeAsync<T>(
+        IMongoCollection<BsonDocument> collection,
+        FilterDefinition<BsonDocument> filter,
+        BsonDocument existing,
+        T patch,
+        JsonTypeInfo<T>? typeInfo,
+        VersionMapping? versionMapping,
+        int callerVersion,
+        string id,
+        string typeName,
+        DateTimeOffset now,
+        IReadOnlyList<PreparedBlobRow> preparedBlobs,
+        CancellationToken ct) where T : class
+    {
+        var storedData = existing[MongoFields.Data].AsBsonDocument;
+        if (versionMapping != null)
+        {
+            var storedVersion = ReadVersion(storedData, versionMapping.JsonPath);
+            // A blind upsert (version 0) merges onto whatever version is stored; a versioned one must match it.
+            if (callerVersion > 0 && storedVersion != callerVersion)
+                throw new ConcurrencyException(typeName, id, callerVersion, storedVersion);
+            versionMapping.SetVersion(patch, storedVersion + 1);
+        }
+
+        var patchJson = this.StripMergePatch<T>(Serialize(patch, typeInfo, this.jsonOptions));
+        var merged = MergeJson(storedData.ToJson(), patchJson);
+        var update = Builders<BsonDocument>.Update
+            .Set(MongoFields.Data, BsonDocument.Parse(merged))
+            .Set(MongoFields.UpdatedAt, now.UtcDateTime);
+        var guarded = Builders<BsonDocument>.Filter.And(filter, Builders<BsonDocument>.Filter.Eq(MongoFields.Data, storedData));
+
+        this.Log($"MongoDB UPSERT (merge) {this.ResolveCollectionName<T>()} Id={id}");
+        await this.SyncBlobsAsync<T>(id, typeName, preparedBlobs, prune: false, ct).ConfigureAwait(false);
+        try
+        {
+            var result = await collection.UpdateOneAsync(guarded, update, cancellationToken: ct).ConfigureAwait(false);
+            return result.MatchedCount == 1;
+        }
+        catch (MongoException ex) when (this.MatchUniqueViolation<T>(ex, typeName, id) is { } unique)
+        {
+            throw unique;
+        }
     }
 
     // A type is eligible for the bulk-write fast path only when none of the per-document concerns apply —
-    // version guards, temporal history, query filters, tenant scoping, or per-doc interceptors. Anything
-    // else loops the single-doc method (the proven per-doc path) instead.
+    // version guards, temporal history, query filters, tenant scoping, per-doc interceptors, or blob sidecars (which
+    // the single-doc paths write, prune and cascade-delete). Anything else loops the single-doc method (the proven
+    // per-doc path) instead.
     bool MongoBatchEligible(Type documentType)
         => this.options.ResolveVersionMapping(documentType) == null
         && this.options.ResolveTemporalMapping(documentType) == null
         && this.options.ResolveQueryFilters(documentType).Count == 0
+        && this.options.ResolveBlobMappings(documentType).Count == 0
         && !this.options.Interceptors.HasPerDoc;
 
     public Task<int> BatchUpsert<T>(IEnumerable<T> patches, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -602,27 +684,41 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
         foreach (var d in existingDocs)
             existingById[d[MongoFields.Id].AsString] = d;
 
-        var models = new List<WriteModel<BsonDocument>>(list.Count);
+        // Patches are folded per id in order — a repeated id merges each patch onto the previous result, so the batch
+        // writes one model per document (two inserts of one id would collide; two updates from one snapshot would
+        // drop the earlier patch).
+        var bodies = new Dictionary<string, string>(StringComparer.Ordinal);
+        var order = new List<string>();
         var createdAts = new DateTimeOffset?[list.Count];
         for (var i = 0; i < list.Count; i++)
         {
-            var patch = list[i];
-            var id = accessor.GetIdAsString(patch);
-            var compositeId = CompositeId(typeName, id);
-            var patchJson = this.StripMergePatch<T>(Serialize(patch, typeInfo, this.jsonOptions));
-            if (existingById.TryGetValue(compositeId, out var existing))
+            var compositeId = CompositeId(typeName, accessor.GetIdAsString(list[i]));
+            var patchJson = this.StripMergePatch<T>(Serialize(list[i], typeInfo, this.jsonOptions));
+            existingById.TryGetValue(compositeId, out var existing);
+            if (bodies.TryGetValue(compositeId, out var body))
+                bodies[compositeId] = MergeJson(body, patchJson);
+            else
             {
-                var merged = MergeJson(existing[MongoFields.Data].AsBsonDocument.ToJson(), patchJson);
+                order.Add(compositeId);
+                bodies[compositeId] = existing == null ? patchJson : MergeJson(existing[MongoFields.Data].AsBsonDocument.ToJson(), patchJson);
+            }
+            createdAts[i] = existing == null ? now : ReadBsonTimestamp(existing, MongoFields.CreatedAt);
+        }
+
+        var models = new List<WriteModel<BsonDocument>>(order.Count);
+        foreach (var compositeId in order)
+        {
+            var body = bodies[compositeId];
+            if (existingById.ContainsKey(compositeId))
+            {
                 var update = Builders<BsonDocument>.Update
-                    .Set(MongoFields.Data, BsonDocument.Parse(merged))
+                    .Set(MongoFields.Data, BsonDocument.Parse(body))
                     .Set(MongoFields.UpdatedAt, now.UtcDateTime);
                 models.Add(new UpdateOneModel<BsonDocument>(Builders<BsonDocument>.Filter.Eq(MongoFields.Id, compositeId), update));
-                createdAts[i] = ReadBsonTimestamp(existing, MongoFields.CreatedAt);
             }
             else
             {
-                models.Add(new InsertOneModel<BsonDocument>(BuildEnvelope(id, typeName, patchJson, now.UtcDateTime)));
-                createdAts[i] = now;
+                models.Add(new InsertOneModel<BsonDocument>(BuildEnvelope(compositeId[(typeName.Length + 1)..], typeName, body, now.UtcDateTime)));
             }
         }
 
@@ -1100,26 +1196,69 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
 
     public virtual bool SupportsFullText => this.options.Mappings.FullTextMappings.Count > 0;
 
-    async Task EnsureTextIndexAsync<T>(IMongoCollection<BsonDocument> collection, FullTextMapping mapping, CancellationToken ct) where T : class
+    // MongoDB allows one text index per collection, and several document types can share a collection (the default
+    // "documents" one). The index therefore covers the union of every full-text-mapped field of every type stored in
+    // the collection — $text is scoped to the queried type by the typeName match alongside it. When the existing text
+    // index is missing a field (another type, or a mapping added later) it is dropped and rebuilt over the union of
+    // its fields and ours, so a store never removes the fields another store relies on.
+    async Task EnsureTextIndexAsync(IMongoCollection<BsonDocument> collection, CancellationToken ct)
     {
-        if (!this.ftsIndexed.TryAdd(collection.CollectionNamespace.FullName, 0))
+        var collectionName = collection.CollectionNamespace.CollectionName;
+        var wanted = new SortedSet<string>(
+            this.options.Mappings.FullTextMappings.Values
+                .Where(m => this.options.ResolveCollectionName(TypeNameResolver.Resolve(m.DocumentType, this.options.TypeNameResolution)) == collectionName)
+                .SelectMany(m => m.JsonPaths)
+                .Select(p => $"{MongoFields.Data}.{p}"),
+            StringComparer.Ordinal);
+        var cacheKey = string.Join("|", wanted);
+        if (this.ftsIndexed.TryGetValue(collection.CollectionNamespace.FullName, out var ensured) && ensured == cacheKey)
             return;
 
-        var keys = new BsonDocument();
-        foreach (var path in mapping.JsonPaths)
-            keys[$"{MongoFields.Data}.{path}"] = "text";
+        for (var attempt = 0; ; attempt++)
+        {
+            var (existingName, existingFields) = await FindTextIndexAsync(collection, ct).ConfigureAwait(false);
+            if (existingName != null && wanted.IsSubsetOf(existingFields))
+            {
+                this.ftsIndexed[collection.CollectionNamespace.FullName] = cacheKey;
+                return;
+            }
 
-        var model = new CreateIndexModel<BsonDocument>(keys, new CreateIndexOptions { Name = "fts_text" });
-        try
-        {
-            await collection.Indexes.CreateOneAsync(model, cancellationToken: ct).ConfigureAwait(false);
+            var keys = new BsonDocument();
+            foreach (var field in wanted.Union(existingFields).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+                keys[field] = "text";
+
+            try
+            {
+                if (existingName != null)
+                    await collection.Indexes.DropOneAsync(existingName, ct).ConfigureAwait(false);
+                await collection.Indexes.CreateOneAsync(
+                    new CreateIndexModel<BsonDocument>(keys, new CreateIndexOptions { Name = "fts_text" }),
+                    cancellationToken: ct).ConfigureAwait(false);
+                this.ftsIndexed[collection.CollectionNamespace.FullName] = cacheKey;
+                return;
+            }
+            // Another writer changed the collection's text index in between (IndexNotFound on the drop,
+            // IndexOptionsConflict / IndexKeySpecsConflict / IndexAlreadyExists on the create) — re-read and retry.
+            catch (MongoCommandException ex) when (ex.Code is 27 or 68 or 85 or 86 && attempt < 3)
+            {
+                this.Log($"MongoDB text index on {collectionName} changed concurrently; retrying ({ex.CodeName}).");
+            }
         }
-        catch
-        {
-            // Index may already exist (possibly under a different name) — tolerate and let the query run.
-            this.ftsIndexed.TryRemove(collection.CollectionNamespace.FullName, out _);
-            throw;
-        }
+    }
+
+    // The collection's text index (there is at most one) and the fields it covers, from its weights document.
+    static async Task<(string? Name, IReadOnlyCollection<string> Fields)> FindTextIndexAsync(IMongoCollection<BsonDocument> collection, CancellationToken ct)
+    {
+        using var cursor = await collection.Indexes.ListAsync(ct).ConfigureAwait(false);
+        var indexes = await cursor.ToListAsync(ct).ConfigureAwait(false);
+        var text = indexes.FirstOrDefault(i => i.TryGetValue("key", out var key) && key.AsBsonDocument.Contains("_fts"));
+        if (text == null)
+            return (null, []);
+
+        var fields = text.TryGetValue("weights", out var weights)
+            ? weights.AsBsonDocument.Names.ToList()
+            : [];
+        return (text["name"].AsString, fields);
     }
 
     public virtual Task<IReadOnlyList<FullTextResult<T>>> FullTextSearch<T>(
@@ -1145,7 +1284,7 @@ public partial class MongoDbDocumentStore : DocumentProviderBase, IDocumentStore
         var typeInfo = this.FindTypeInfo<T>(null);
         var typeName = this.ResolveTypeName<T>();
         var collection = this.GetCollection<T>();
-        await this.EnsureTextIndexAsync<T>(collection, mapping, cancellationToken).ConfigureAwait(false);
+        await this.EnsureTextIndexAsync(collection, cancellationToken).ConfigureAwait(false);
 
         // A user filter narrows results post-rank; over-fetch so it doesn't starve the top-N.
         var fetch = filter == null ? maxResults : maxResults * 4;

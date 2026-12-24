@@ -42,13 +42,30 @@ public class CosmosDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
         var (queryDef, typeName, container) = await this.BuildQueryAsync(plan, CosmosDbDocumentStore.SelectData(this.metadata), ct).ConfigureAwait(false);
         var list = await this.store.ExecuteQueryAsync(container, queryDef, typeName, this.TypeInfo, ct).ConfigureAwait(false);
         ComputedReadBack.Apply(list, this.store.Options.ResolveComputedMappings(typeof(T)));
-        return QueryExecution<T>.Complete(list);
+        // A multi-key ordering is not sent to Cosmos (see OrdersServerSide); the base orders and pages the filtered set.
+        return OrdersServerSide(plan) ? QueryExecution<T>.Complete(list) : QueryExecution<T>.Filtered(list);
     }
+
+    /// <summary>
+    /// Cosmos serves a multi-property <c>ORDER BY</c> only from a composite index declared ahead of time for exactly
+    /// that property list and directions — anything else fails with "The order by query does not have a corresponding
+    /// composite index". Arbitrary <c>OrderBy(..).ThenBy(..)</c> chains can't be predicted, so a single key is ordered
+    /// (and paged) server-side, while two or more keys filter server-side and order and page client-side over the
+    /// filtered set — correct for any chain, at the cost of reading every match.
+    /// </summary>
+    static bool OrdersServerSide(QueryPlan<T> plan) => plan.OrderBy.Count <= 1;
 
     // Cosmos satisfies the whole plan server-side and stores the body as JSON, so the raw terminals skip the
     // base's materialize-and-re-serialize fallback entirely.
     protected override async IAsyncEnumerable<string> MaterializeRawAsync(QueryPlan<T> plan, [EnumeratorCancellation] CancellationToken ct)
     {
+        if (!OrdersServerSide(plan))
+        {
+            await foreach (var raw in base.MaterializeRawAsync(plan, ct).ConfigureAwait(false))
+                yield return raw;
+            yield break;
+        }
+
         var (queryDef, typeName, container) = await this.BuildQueryAsync(plan, "c.data", ct).ConfigureAwait(false);
         await foreach (var raw in this.store.ExecuteRawQueryAsync(container, queryDef, typeName, ct).ConfigureAwait(false))
             yield return raw;
@@ -132,7 +149,6 @@ public class CosmosDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
             PartitionKey = new PartitionKey(typeName)
         });
 
-        var uniqueIndexes = this.store.Options.Mappings.ResolveUniqueIndexes(typeof(T));
 
         // Same scalar-value serialization as SetPropertyMatchingAsync; see the justification there.
         [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Scalar field-update values only; see SetPropertyMatchingAsync.")]
@@ -147,22 +163,13 @@ public class CosmosDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
         while (iterator.HasMoreResults)
         {
             var response = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
+            // Each matched document is re-read and replaced If-Match its ETag through the store (re-applied when a
+            // concurrent write lands in between, never overwriting it), and with unique indexes the keys it gains are
+            // claimed in the same batch as its new body.
             foreach (var doc in response)
             {
-                if (uniqueIndexes.Count == 0)
-                {
-                    doc.Data = Apply(doc.Data);
-                    doc.UpdatedAt = CosmosDbDocumentStore.FormatTimestamp(DateTimeOffset.UtcNow);
-
-                    await container.ReplaceItemAsync(doc, doc.Id, new PartitionKey(typeName), cancellationToken: ct).ConfigureAwait(false);
+                if (await this.store.RewriteDataAsync(container, typeName, doc.Id, null, Apply, this.TypeInfo, ct).ConfigureAwait(false))
                     count++;
-                }
-                // With unique indexes each document is re-read and rewritten through the store, so the keys it gains are
-                // claimed in the same batch as its new body.
-                else if (await this.store.RewriteDataAsync(container, typeName, doc.Id, null, Apply, this.TypeInfo, ct).ConfigureAwait(false))
-                {
-                    count++;
-                }
             }
         }
         return count;
@@ -231,7 +238,8 @@ public class CosmosDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
             paramOrdinal += predicateParams.Count;
         }
 
-        if (!isAggregate && plan.OrderBy.Count > 0)
+        var serverOrdering = !isAggregate && OrdersServerSide(plan);
+        if (serverOrdering && plan.OrderBy.Count > 0)
         {
             var orderParts = plan.OrderBy.Select(o =>
             {
@@ -241,35 +249,29 @@ public class CosmosDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
             sb.Append($" ORDER BY {String.Join(", ", orderParts)}");
         }
 
-        if (!isAggregate && (plan.Skip.HasValue || plan.Take.HasValue))
+        if (serverOrdering && (plan.Skip.HasValue || plan.Take.HasValue))
             sb.Append($" OFFSET {plan.Skip ?? 0} LIMIT {plan.Take ?? Int32.MaxValue}");
 
         return (sb.ToString(), allParams);
     }
 
-    string ResolveDataPath<TVal>(Expression<Func<T, TVal>> selector)
+    // Resolved by the shared lowerer — through the type info, so a [JsonPropertyName] rename is the path ordered or
+    // aggregated on, exactly as in a Where — and emitted in bracket notation. x.Metadata.CreatedAt / UpdatedAt is
+    // answered from the envelope; the body never holds it.
+    internal string ResolveDataPath<TVal>(Expression<Func<T, TVal>> selector)
     {
         var body = selector.Body;
         while (body is UnaryExpression { NodeType: ExpressionType.Convert } convert)
             body = convert.Operand;
 
-        // x.Metadata.CreatedAt / UpdatedAt is answered from the envelope — the body never holds it. The shared lowerer
-        // validates the chain (root document only, a stored timestamp) and names the field.
-        if (body is MemberExpression { Expression.Type: var owner } && owner == typeof(DocumentMetadata))
+        var node = ExpressionLowerer.LowerValue(body, this.Context.JsonOptions, this.TypeInfo ?? this.Context.JsonOptions.GetTypeInfo(typeof(T)));
+        return node switch
         {
-            var node = ExpressionLowerer.LowerValue(body, this.Context.JsonOptions, this.TypeInfo ?? this.Context.JsonOptions.GetTypeInfo(typeof(T)));
-            return CosmosDbDocumentStore.EnvelopePath(((EnvelopeFieldNode)node).Field);
-        }
-
-        var parts = new List<string>();
-        while (body is MemberExpression member)
-        {
-            var name = this.Context.JsonOptions.PropertyNamingPolicy?.ConvertName(member.Member.Name) ?? member.Member.Name;
-            parts.Insert(0, name);
-            body = member.Expression;
-        }
-
-        return $"c.data.{string.Join(".", parts)}";
+            EnvelopeFieldNode e => CosmosDbDocumentStore.EnvelopePath(e.Field),
+            RootFieldNode f => CosmosDbDocumentStore.DataPath(f.JsonPath),
+            GuardedFieldNode g => CosmosDbDocumentStore.DataPath(g.Field.JsonPath),
+            _ => throw new NotSupportedException($"Cannot order or aggregate on '{body}' in a CosmosDB query; use a document property.")
+        };
     }
 
     static async Task<TValue> ExecuteScalarAsync<TValue>(Container container, QueryDefinition queryDef, string typeName, CancellationToken ct)
@@ -279,7 +281,6 @@ public class CosmosDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
             PartitionKey = new PartitionKey(typeName)
         });
 
-        var response = await iterator.ReadNextAsync(ct).ConfigureAwait(false);
-        return response.FirstOrDefault()!;
+        return await CosmosDbDocumentStore.DrainScalarAsync(iterator, ct).ConfigureAwait(false);
     }
 }

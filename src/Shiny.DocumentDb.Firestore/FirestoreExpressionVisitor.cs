@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using Shiny.DocumentDb.Internal;
 using Shiny.DocumentDb.Internal.Query;
@@ -69,14 +70,17 @@ internal static class FirestoreExpressionVisitor
         string? path;
         bool envelope;
         Expression valueExpr;
+        Expression memberExpr;
         var effectiveOp = op.Value;
         if (TryResolveSide(cmp.Left, parameter, jsonOptions, typeInfo, out path, out envelope))
         {
             valueExpr = cmp.Right;
+            memberExpr = cmp.Left;
         }
         else if (TryResolveSide(cmp.Right, parameter, jsonOptions, typeInfo, out path, out envelope))
         {
             valueExpr = cmp.Left;
+            memberExpr = cmp.Right;
             // Flip the operator when the member is on the right (value OP member → member FLIP value).
             effectiveOp = effectiveOp switch
             {
@@ -93,8 +97,17 @@ internal static class FirestoreExpressionVisitor
         }
 
         var raw = ExpressionInterpreter.EvaluateClosed(valueExpr);
-        var normalized = envelope ? TryNormalizeTimestamp(raw, out var value) : TryNormalizeValue(raw, out value);
+        // An enum comparison compiles to Convert(x.Prop, int) == 1, so the comparand arrives as the underlying number.
+        // Turn it back into the enum so it is rendered the way the body stores it (number or name).
+        var memberType = MemberType(memberExpr);
+        if (memberType.IsEnum && raw != null && raw is not Enum)
+            raw = Enum.ToObject(memberType, raw);
+        var normalized = envelope ? TryNormalizeTimestamp(raw, out var value) : TryNormalizeValue(raw, jsonOptions, out value);
         if (!normalized)
+            return;
+
+        // An enum stored by name orders alphabetically, not in declaration order: only its equality pushes down.
+        if (raw is Enum && value is string && effectiveOp != FirestoreOp.Equal)
             return;
 
         if (effectiveOp != FirestoreOp.Equal)
@@ -106,6 +119,13 @@ internal static class FirestoreExpressionVisitor
         }
 
         clauses.Add(new FirestoreClause(path!, effectiveOp, value!));
+    }
+
+    static Type MemberType(Expression e)
+    {
+        if (e is UnaryExpression { NodeType: ExpressionType.Convert } u)
+            e = u.Operand;
+        return Nullable.GetUnderlyingType(e.Type) ?? e.Type;
     }
 
     static bool TryResolveSide<T>(
@@ -209,7 +229,7 @@ internal static class FirestoreExpressionVisitor
     }
 
     // Only push values whose Firestore representation exactly matches the serialized JSON body.
-    static bool TryNormalizeValue(object? raw, out object? value)
+    static bool TryNormalizeValue(object? raw, JsonSerializerOptions jsonOptions, out object? value)
     {
         value = null;
         switch (raw)
@@ -221,8 +241,14 @@ internal static class FirestoreExpressionVisitor
                 value = raw;
                 return true;
             case Enum e:
-                value = Convert.ToInt64(e);
-                return true;
+                // Rendered through the store's options, so a JsonStringEnumConverter's name matches the stored body.
+                value = JsonUpdateApplier.ToNode(e, jsonOptions) switch
+                {
+                    JsonValue v when v.GetValueKind() == JsonValueKind.String => v.GetValue<string>(),
+                    JsonValue v when v.GetValueKind() == JsonValueKind.Number => (object)Convert.ToInt64(e),
+                    _ => null
+                };
+                return value != null;
             case byte or sbyte or short or ushort or int or uint or long:
                 value = Convert.ToInt64(raw);
                 return true;

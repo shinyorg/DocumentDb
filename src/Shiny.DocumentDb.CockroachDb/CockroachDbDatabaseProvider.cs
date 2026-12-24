@@ -56,7 +56,12 @@ public class CockroachDbDatabaseProvider : PostgreSqlDatabaseProvider
     // — so the definition is reported and the size/scan columns are left null rather than guessed at.
     public override string BuildListAllIndexesSql(string tableName)
         => $"SELECT indexname, indexdef, NULL, NULL FROM pg_indexes " +
-           $"WHERE tablename = '{tableName.ToLowerInvariant()}' ORDER BY indexname;";
+           $"WHERE tablename = {QuoteLiteral(tableName)} ORDER BY indexname;";
+
+    // An index name is only unique per table here (PostgreSQL makes it unique per schema), so an unqualified DROP INDEX
+    // is ambiguous once two tables carry the same JSON index; table@index names exactly one.
+    public override string BuildDropIndexSql(string indexName, string tableName)
+        => $"DROP INDEX IF EXISTS {QuoteTable(tableName)}@{indexName};";
 
     // CockroachDB has no CREATE EXTENSION; skip the per-connection provisioning the base uses for fuzzystrmatch.
     public override Task InitializeConnectionAsync(DbConnection connection, CancellationToken ct)

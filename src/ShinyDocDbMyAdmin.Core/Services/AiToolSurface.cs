@@ -75,10 +75,6 @@ public sealed class AiToolSurface(DocumentAdminService admin, ProfileStore profi
         "outbox_status"
     ];
 
-    /// <summary>Backwards-compatible alias for <see cref="ReadOnlyToolNames"/>.</summary>
-    [Obsolete("Use ReadOnlyToolNames.")]
-    public static readonly IReadOnlyList<string> ToolNames = ReadOnlyToolNames;
-
     /// <summary>The tool name for insert, registered only when opted in.</summary>
     public const string InsertToolName = "insert_document";
 

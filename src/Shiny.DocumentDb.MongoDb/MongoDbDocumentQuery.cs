@@ -173,23 +173,7 @@ public class MongoDbDocumentQuery<T> : DocumentQueryBase<T> where T : class
         return sorts.Count == 1 ? sorts[0] : Builders<BsonDocument>.Sort.Combine(sorts);
     }
 
+    // Resolved like a Where field — through the type info, so a [JsonPropertyName] rename is the sorted path too.
     string ResolveOrderField<TVal>(Expression<Func<T, TVal>> selector)
-    {
-        var body = selector.Body;
-        while (body is UnaryExpression { NodeType: ExpressionType.Convert } convert)
-            body = convert.Operand;
-
-        if (MongoExpressionVisitor.TryResolveEnvelopeField(body, MongoFields.Data, out var envelopeField))
-            return envelopeField!;
-
-        var parts = new List<string>();
-        while (body is MemberExpression member)
-        {
-            var name = this.Context.JsonOptions.PropertyNamingPolicy?.ConvertName(member.Member.Name) ?? member.Member.Name;
-            parts.Insert(0, name);
-            body = member.Expression;
-        }
-
-        return $"{MongoFields.Data}.{string.Join(".", parts)}";
-    }
+        => MongoExpressionVisitor.ResolveField(selector.Body, this.Context.JsonOptions, this.TypeInfo, MongoFields.Data);
 }

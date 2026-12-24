@@ -93,6 +93,7 @@ public partial class DocumentStore
             AddParameter(cmd, "@typeName", target.TypeName);
             this.AddTenantParam(cmd);
             BindParameters(cmd, parameters);
+            this.AppendGlobalFilters(cmd, target);
 
             this.Log(cmd.CommandText);
             return await ReadListAsync(cmd, json => (JsonNode)JsonNode.Parse(json)!, cancellationToken).ConfigureAwait(false);
@@ -110,6 +111,7 @@ public partial class DocumentStore
                 AddParameter(cmd, "@typeName", target.TypeName);
                 this.AddTenantParam(cmd);
                 BindParameters(cmd, parameters);
+                this.AppendGlobalFilters(cmd, target);
             },
             json => (JsonNode)JsonNode.Parse(json)!,
             cancellationToken);
@@ -160,7 +162,7 @@ public partial class DocumentStore
             }
             catch
             {
-                await transaction.RollbackAsync(ct).ConfigureAwait(false);
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                 throw;
             }
             return 0;
@@ -451,7 +453,7 @@ public partial class DocumentStore
 
     // DocumentWriteContext.DocumentType is non-nullable, so a schema-free write runs no per-document
     // interceptors. Making it nullable is a public breaking change that deserves its own release note.
-    DocumentWriteContext? NewJsonWriteContext(DocumentOperation op, JsonLaneTarget target, string rawJson)
+    DocumentWriteContext? NewJsonWriteContext(DocumentOperation op, JsonLaneTarget target, string? rawJson, object? id = null)
     {
         if (target.DocumentType == null)
             return null;
@@ -472,7 +474,7 @@ public partial class DocumentStore
             Source = DocumentOperationScope.Current,
             DocumentType = type,
             TypeName = typeName,
-            Id = null,
+            Id = id,
             Document = null,
             RawJson = rawJson,
             // On the late-bound JSON lane ctx.Store is the top-level store (committed-state / best-effort tier —
@@ -487,12 +489,29 @@ public partial class DocumentStore
     // schema-free collection, so the concept does not apply rather than being unimplemented.
     void AppendGlobalFilters(DbCommand cmd, JsonLaneTarget target)
     {
-        if (target.DocumentType is not { } type)
+        var clause = this.BindGlobalFilters(cmd, target);
+        if (clause == null)
             return;
+
+        var sql = cmd.CommandText.TrimEnd();
+        var hasTrailingSemicolon = sql.EndsWith(';');
+        if (hasTrailingSemicolon)
+            sql = sql.Substring(0, sql.Length - 1).TrimEnd();
+        cmd.CommandText = sql + $" AND ({clause})" + (hasTrailingSemicolon ? ";" : "");
+    }
+
+    /// <summary>
+    /// Translates a type-keyed collection's global query filters into a WHERE fragment and binds its parameters onto
+    /// <paramref name="cmd"/>; null for a schema-free collection or a type without filters.
+    /// </summary>
+    string? BindGlobalFilters(DbCommand cmd, JsonLaneTarget target)
+    {
+        if (target.DocumentType is not { } type)
+            return null;
 
         var filters = this.options.ResolveQueryFilters(type);
         if (filters.Count == 0)
-            return;
+            return null;
 
         JsonTypeInfo info;
         try
@@ -517,14 +536,9 @@ public partial class DocumentStore
 
         var node = ExpressionLowerer.Lower(body, this.jsonOptions, info);
         var (clause, parms) = SqlPredicateEmitter.Emit(node, this.provider);
-
-        var sql = cmd.CommandText.TrimEnd();
-        var hasTrailingSemicolon = sql.EndsWith(';');
-        if (hasTrailingSemicolon)
-            sql = sql.Substring(0, sql.Length - 1).TrimEnd();
-        cmd.CommandText = sql + $" AND ({clause})" + (hasTrailingSemicolon ? ";" : "");
         foreach (var kv in parms)
             AddParameter(cmd, kv.Key, kv.Value);
+        return clause;
     }
 }
 

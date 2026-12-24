@@ -13,6 +13,16 @@ public partial class CosmosDbDocumentStore
     internal static string SelectData(DocumentMetadataAccessor? metadata)
         => metadata == null ? "c.data" : "c.data, c.createdAt, c.updatedAt";
 
+    /// <summary>
+    /// A body path in Cosmos SQL, in bracket notation — <c>c.data["address"]["city"]</c> — so a property named after a
+    /// reserved word (<c>value</c>, <c>order</c>, <c>top</c>, <c>group</c>…) or carrying a hyphen is still a valid path.
+    /// </summary>
+    internal static string DataPath(string jsonPath) => "c.data" + BracketPath(jsonPath);
+
+    /// <summary>The bracket-notation accessor chain for a dotted JSON path (<c>a.b</c> → <c>["a"]["b"]</c>).</summary>
+    internal static string BracketPath(string jsonPath)
+        => string.Concat(jsonPath.Split('.').Select(p => "[\"" + p.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"]"));
+
     /// <summary>The envelope field a <see cref="DocumentMetadata"/> timestamp is answered from.</summary>
     internal static string EnvelopePath(Internal.Query.EnvelopeField field)
         => field == Internal.Query.EnvelopeField.CreatedAt ? "c.createdAt" : "c.updatedAt";

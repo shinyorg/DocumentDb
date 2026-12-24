@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -19,7 +20,12 @@ namespace Shiny.DocumentDb.Internal.Query;
 sealed class FilterTemplate<T> where T : class
 {
     readonly Dictionary<ParameterExpression, int> slotIndex;
-    readonly ConcurrentDictionary<TemplateLoweringContext, PredicateNode?> lowered = new();
+    // Lowered IR per store. A compiled filter is typically a static field that outlives every store it runs against
+    // (tenant stores come and go), so the cache must not pin them: it is keyed weakly on the store's serializer options
+    // — the entry goes when the store does — and each options instance holds a bounded set of contexts, in case one
+    // options instance is shared by many short-lived stores.
+    const int ContextsPerOptions = 32;
+    readonly ConditionalWeakTable<JsonSerializerOptions, ConcurrentDictionary<TemplateLoweringContext, PredicateNode?>> lowered = new();
 
     public FilterTemplate(ParameterExpression document, Expression body, IReadOnlyList<ParameterExpression> slots)
     {
@@ -49,13 +55,18 @@ sealed class FilterTemplate<T> where T : class
     public IDocumentQuery<T> ApplyTo(IDocumentQuery<T> query, object?[] values)
         => query is ITemplateFilterQuery<T> templated ? templated.Where(this, values) : query.Where(this.Bind(values));
 
+    /// <summary>Number of lowered contexts held for <paramref name="options"/> — for tests.</summary>
+    internal int LoweredContextCount(JsonSerializerOptions options)
+        => this.lowered.TryGetValue(options, out var perOptions) ? perOptions.Count : 0;
+
     /// <summary>
     /// The template lowered for <paramref name="context"/>, or null when it cannot be lowered once for reuse — the
     /// caller then lowers <see cref="Bind"/>'s expression, which also surfaces any genuine translation error.
     /// </summary>
     public PredicateNode? Lowered(TemplateLoweringContext context)
     {
-        if (this.lowered.TryGetValue(context, out var node))
+        var perOptions = this.lowered.GetValue(context.JsonOptions, static _ => new ConcurrentDictionary<TemplateLoweringContext, PredicateNode?>());
+        if (perOptions.TryGetValue(context, out var node))
             return node;
 
         try
@@ -69,8 +80,9 @@ sealed class FilterTemplate<T> where T : class
             // bound expression decides, every time, exactly as a one-off predicate would.
             node = null;
         }
-        // One entry per store the template runs against — bounded by the stores a process holds.
-        this.lowered.TryAdd(context, node);
+        if (perOptions.Count >= ContextsPerOptions)
+            perOptions.Clear();
+        perOptions.TryAdd(context, node);
         return node;
     }
 
@@ -83,7 +95,8 @@ sealed class FilterTemplate<T> where T : class
 
 /// <summary>
 /// Everything lowering a template depends on besides the template itself — all per-store references, compared by
-/// identity, so one template caches one lowered IR per store (and per collection binding) it runs against.
+/// identity, so one template caches one lowered IR per store (and per collection binding) it runs against, for as
+/// long as that store's serializer options are alive.
 /// </summary>
 sealed record TemplateLoweringContext(
     JsonSerializerOptions JsonOptions,

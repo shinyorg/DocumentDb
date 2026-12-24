@@ -247,11 +247,11 @@ static class ExpressionLowerer
 
         PredicateNode LowerComparison(BinaryExpression node, ElementScope scope)
         {
-            // null comparisons collapse to a null check on the non-null side.
+            // null comparisons collapse to a null check on the non-null side (or to false for an ordering operator).
             if (ClosureValueExtractor.IsNullConstant(node.Right))
-                return this.LowerNullCheck(node.Left, node.NodeType == ExpressionType.Equal, scope);
+                return this.LowerNullComparison(node.Left, node.NodeType, scope);
             if (ClosureValueExtractor.IsNullConstant(node.Left))
-                return this.LowerNullCheck(node.Right, node.NodeType == ExpressionType.Equal, scope);
+                return this.LowerNullComparison(node.Right, node.NodeType, scope);
 
             // A template argument may be null at bind time: keep both outcomes, and let the binder pick.
             if (slots != null)
@@ -264,13 +264,25 @@ static class ExpressionLowerer
                 {
                     var other = rightSlot != null ? node.Left : node.Right;
                     var nonNull = this.LowerNonNullComparison(node, scope);
-                    var whenNull = this.LowerNullCheck(other, node.NodeType == ExpressionType.Equal, scope);
+                    var whenNull = this.LowerNullComparison(other, node.NodeType, scope);
                     return new SlotNullableCompareNode((rightSlot ?? leftSlot)!, nonNull, whenNull);
                 }
             }
 
             return this.LowerNonNullComparison(node, scope);
         }
+
+        // A comparison against null: == / != are null tests, while an ordering operator (> >= < <=) over a lifted
+        // nullable is always false in C# — `x.Age > min` with a null min matches nothing, never "Age IS NOT NULL".
+        // The empty IN is the IR's portable "matches nothing" (every emitter renders it as 1 = 0).
+        PredicateNode LowerNullComparison(Expression other, ExpressionType op, ElementScope scope) => op switch
+        {
+            ExpressionType.Equal => this.LowerNullCheck(other, true, scope),
+            ExpressionType.NotEqual => this.LowerNullCheck(other, false, scope),
+            _ => MatchesNothing
+        };
+
+        static readonly PredicateNode MatchesNothing = new InNode(new ConstantNode(null), []);
 
         PredicateNode LowerNonNullComparison(BinaryExpression node, ElementScope scope)
         {
@@ -401,6 +413,20 @@ static class ExpressionLowerer
                     _ => LikeKind.EndsWith
                 };
                 var target = this.LowerValue(node.Object, scope);
+                if (IgnoresCase(node))
+                {
+                    // Case-insensitive overload: LOWER(target) LIKE lower(argument). The argument is folded here, so
+                    // a template slot can't stay a parameter — the compiled filter binds by substitution instead.
+                    if (this.Slot(node.Arguments[0]) != null)
+                        throw NotLowerable("a case-insensitive string comparison");
+                    var folded = ExtractValue(node.Arguments[0]) switch
+                    {
+                        string str => str.ToLowerInvariant(),
+                        char ch => char.ToLowerInvariant(ch).ToString(),
+                        var other => other
+                    };
+                    return new LikeNode(new ScalarFnNode(ScalarFn.Lower, [target], typeof(string)), folded, kind);
+                }
                 // A template argument rides in the LikeNode as its ParameterNode; the binder swaps in the value.
                 var arg = (object?)this.Slot(node.Arguments[0]) ?? ExtractValue(node.Arguments[0]);
                 return new LikeNode(target, arg, kind);
@@ -422,6 +448,26 @@ static class ExpressionLowerer
             }
 
             throw new NotSupportedException($"Method '{node.Method.Name}' on '{node.Method.DeclaringType?.Name}' is not supported.");
+        }
+
+        // Whether a string Contains/StartsWith/EndsWith call asks for a case-insensitive match: a StringComparison
+        // argument (…IgnoreCase) or StartsWith/EndsWith(value, ignoreCase, culture). The comparison must be a
+        // constant — a member of the document can't drive it. Overloads beyond these are rejected rather than having
+        // an argument silently dropped.
+        static bool IgnoresCase(MethodCallExpression node)
+        {
+            if (node.Arguments.Count == 1)
+                return false;
+
+            var second = node.Arguments[1];
+            if (second.Type == typeof(StringComparison) && TryExtractConstantValue(ClosureValueExtractor.StripConvert(second), out var comparison) && comparison is StringComparison sc)
+                return sc is StringComparison.OrdinalIgnoreCase or StringComparison.CurrentCultureIgnoreCase or StringComparison.InvariantCultureIgnoreCase;
+
+            if (second.Type == typeof(bool) && TryExtractConstantValue(second, out var flag) && flag is bool ignoreCase)
+                return ignoreCase;
+
+            throw new NotSupportedException(
+                $"'{node.Method.Name}' with these arguments is not supported in a query predicate. Pass a constant StringComparison (or ignoreCase flag).");
         }
 
         string FieldJsonPath(Expression fieldExpr, ElementScope scope) => this.LowerValue(fieldExpr, scope) switch

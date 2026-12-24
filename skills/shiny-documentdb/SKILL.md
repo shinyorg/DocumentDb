@@ -245,6 +245,9 @@ triggers:
   - custom provider
   - write a provider
   - Cancel interceptor
+  - OnCommitted
+  - after commit
+  - OrleansSystemDocuments
   - cancel a write
   - replace a write
   - QueryAs
@@ -1779,7 +1782,7 @@ var modified = new Order
     Tags = ["priority", "expedited"]
 };
 
-// Returns JsonPatchDocument<Order> from SystemTextJsonPatch
+// Returns an RFC 6902 JsonPatchDocument<Order> (built in; ApplyTo inserts into arrays and throws on missing targets)
 var patch = await store.GetDiff("ord-1", modified);
 // patch.Operations:
 //   Replace /status → Delivered
@@ -2309,13 +2312,13 @@ siloBuilder.AddDocumentDbGrainStorage("Default", o =>
 siloBuilder.AddMongoDbGrainStorage("Default", connectionString, databaseName: "orleans");
 siloBuilder.AddCosmosDbGrainStorage("Default", connectionString, databaseName: "orleans");
 
-// Any other backend — generic escape hatch; you map GrainStateRecord + version property
+// Any other backend — generic escape hatch; the store must carry the Orleans version mappings
 siloBuilder.AddDocumentDbGrainStorage("Default", o =>
 {
     o.StoreFactory = sp =>
     {
         var opts = new LiteDbDocumentStoreOptions { ConnectionString = "Filename=grains.db" };
-        opts.ConfigureDocument<GrainStateRecord>(cfg => cfg.MapVersionProperty(x => x.Version));
+        OrleansSystemDocuments.Configure(opts);   // required: a StoreFactory store without it fails at startup
         return new LiteDbDocumentStore(opts);
     };
 });
@@ -3576,6 +3579,8 @@ public async Task AfterWrite(DocumentWriteContext ctx, CancellationToken ct)
 ```
 
 **Ordering:** both interceptor interfaces expose `int Order => 0` — lower runs first; ties keep registration order (options before DI).
+
+**Side effects after commit — `ctx.OnCommitted(ct => ..., ct)`:** for anything that must only happen once the write is durable (queue a message, call an external API). Inside a unit of work / `SaveChanges` / explicit transaction / single relational write it runs after the outermost commit and is dropped on rollback; with no pending transaction it runs immediately (inside `AfterWrite` — don't call back into the same store from it). Prefer this over doing external side effects directly in `AfterWrite`, which runs before commit.
 
 **Replacing a write — `ctx.Cancel()` (11.4):** in `BeforeWrite`, `ctx.Cancel(bool succeeded = true)` tells the store to issue **no** write for the operation because the interceptor performed one itself. No `AfterWrite` fires, no change notification / temporal history entry is written, and later interceptors are skipped. `Remove` returns the `succeeded` value; `Insert`/`Update`/`Upsert` return nothing, so it's ignored there. Set-based: `DocumentBulkContext.Cancel(int affected = 0)` in `BeforeBulkWrite`, with `ctx.QueryAs<T>()` giving back the originating query (same predicate + filters; `null` for `Clear`, where `ctx.Store` is the handle). Do the replacement write through `ctx.Store`/`ctx.Session` so it commits with the same unit. Valid only in the before-hook (throws elsewhere). To **fail** a write, throw — `Cancel` is not an error path. Cancelling during a provider `BatchInsert` (one set write) throws `NotSupportedException`; on relational stores a registered per-doc interceptor already makes `BatchInsert` loop the single-doc insert, so cancelling just skips that document. **Don't hand-roll soft delete on this — use `cfg.AddSoftDelete(...)` below.**
 

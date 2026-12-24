@@ -135,7 +135,12 @@
         // Only a container started with the flag can be framed. Checking what it was actually created
         // with beats trying to detect the block from the iframe: a refused embed just renders blank, with
         // nothing the parent page is allowed to observe.
-        const embeddable = (container?.Config?.Env || []).some(e => e.startsWith(FRAME_ANCESTORS_ENV + '='));
+        // A container from an older version of this tab carries "any", which the app now refuses (it would
+        // let any page frame it) - that one shows the "not embeddable" card, and Remove + Start fixes it.
+        const embeddable = (container?.Config?.Env || [])
+            .filter(e => e.startsWith(FRAME_ANCESTORS_ENV + '='))
+            .map(e => e.slice(FRAME_ANCESTORS_ENV.length + 1).trim().toLowerCase())
+            .some(v => v !== '' && v !== 'any' && v !== '*' && v !== 'self');
 
         setStatus(
             exists ? (running ? 'running' : 'stopped') : 'missing',
@@ -191,6 +196,35 @@
             else
                 ui.frame.removeAttribute('src');
         }
+    }
+
+    // The frame-ancestors sources that match this tab and nothing else, comma-separated (the SDK refuses a
+    // space- or quote-bearing argument; the app turns the commas back into a CSP list).
+    //
+    // Docker Desktop does not document the origin it serves extension UIs from, so it is read from the
+    // page itself rather than hard-coded. Browsers test frame-ancestors against *every* ancestor, so the
+    // pages above this one (location.ancestorOrigins, which Docker Desktop's Chromium provides) are
+    // included too. Each becomes:
+    //   - an exact origin when it is http(s) - e.g. `docker extension dev ui-source ... localhost:3000`;
+    //   - a scheme-only source otherwise (e.g. `docker-desktop-extension:`, `file:`): a custom scheme is
+    //     only ever rendered by Docker Desktop itself, and an opaque ("null") origin cannot be named in
+    //     CSP at all, so its scheme is the tightest thing that still matches.
+    function frameAncestorSources() {
+        const sourceFor = (origin, protocol) => {
+            if (/^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(origin))
+                return origin.toLowerCase();
+
+            const scheme = (protocol || (/^[a-z][a-z0-9+.-]*:/i.exec(origin) || [])[0] || '').toLowerCase();
+            return /^[a-z][a-z0-9+.-]*:$/.test(scheme) && scheme !== 'http:' && scheme !== 'https:' ? scheme : null;
+        };
+
+        const sources = [sourceFor(window.location.origin, window.location.protocol)];
+        for (const ancestor of Array.from(window.location.ancestorOrigins || []))
+            sources.push(sourceFor(ancestor, null));
+
+        const unique = [...new Set(sources.filter(s => s))];
+        // Should never be empty; if it somehow is, 'self' keeps Blazor's refusal rather than opening up.
+        return unique.length > 0 ? unique.join(',') : 'self';
     }
 
     function hostPortOf(container) {
@@ -314,13 +348,16 @@
             // straight onto the app instead of onto a setup form once per reboot.
             '--restart', 'unless-stopped',
 
-            '-p', `${port}:8080`,
+            // Loopback only. The iframe and "Open in browser" both use localhost; publishing on every
+            // interface would hand an unauthenticated database client to anyone on the same network.
+            '-p', `127.0.0.1:${port}:8080`,
             '-v', `${volume}:/data`,
 
-            // What lets the tab show the app instead of just launching it. Scoped to this container, and
-            // only ever set here - a container someone starts by hand keeps Blazor's default refusal.
-            // "any" rather than the CSP-idiomatic "*", which the SDK reads as a glob and rejects.
-            '-e', `${FRAME_ANCESTORS_ENV}=any`
+            // What lets the tab show the app instead of just launching it - and only this tab. The value
+            // is the frame-ancestors source list for wherever this page is actually running, worked out
+            // at runtime (see frameAncestorSources), never "any": a tool that reads and writes your
+            // databases must not be frameable by an arbitrary page you happen to visit.
+            '-e', `${FRAME_ANCESTORS_ENV}=${frameAncestorSources()}`
         ];
 
         // What ProvidedConnections looks for. Almost the pair the Aspire integration emits - a seeded

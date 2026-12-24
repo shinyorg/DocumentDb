@@ -56,7 +56,7 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
 
     public string? BuildSpatialDistanceSql(string? tableName, string jsonPath, string geoJsonParam, string wktParam)
         => this.PortableSpatial ? null
-            : $"ST_Distance((ST_GeomFromGeoJSON((Data->'{jsonPath}')::text))::geography, (ST_GeomFromGeoJSON({geoJsonParam}))::geography)";
+            : $"ST_Distance((ST_GeomFromGeoJSON((Data #> {BuildPgPath(jsonPath)})::text))::geography, (ST_GeomFromGeoJSON({geoJsonParam}))::geography)";
 
     /// <summary>Forces the dependency-free envelope tier (no PostGIS, no native ST_* pushdown for
     /// DocumentFunctions-in-Where). Default false → PostGIS is enabled at init and used natively.</summary>
@@ -243,11 +243,15 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
         return $"CREATE INDEX IF NOT EXISTS {indexName} ON \"{tableName}\" ({exprs}) WHERE TypeName = '{typeName}';";
     }
 
-    public string BuildDropIndexSql(string indexName, string tableName)
+    public virtual string BuildDropIndexSql(string indexName, string tableName)
         => $"DROP INDEX IF EXISTS {indexName};";
 
+    // The table is created quoted, so pg_indexes holds its name verbatim; JSON index names are created unquoted, so
+    // PostgreSQL folds them to lower case — hence ILIKE against the core's mixed-case prefix, with the prefix's
+    // underscores escaped so they match only an underscore. The names come back folded, which is the spelling the
+    // unquoted DROP INDEX folds to as well.
     public string BuildListJsonIndexesSql(string tableName, string prefix)
-        => $"SELECT indexname FROM pg_indexes WHERE tablename = '{tableName.ToLowerInvariant()}' AND indexname LIKE @prefix;";
+        => $"SELECT indexname FROM pg_indexes WHERE tablename = {QuoteLiteral(tableName)} AND indexname ILIKE REPLACE(@prefix, '_', '\\_');";
 
     // pg_stat_user_indexes.idx_scan is the count since the last stats reset, which is what makes
     // "this index has never been used" answerable here and not on most other engines.
@@ -260,7 +264,7 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
             FROM pg_indexes i
             LEFT JOIN pg_class c ON c.relname = i.indexname
             LEFT JOIN pg_stat_user_indexes s ON s.indexrelname = i.indexname AND s.relname = i.tablename
-            WHERE i.tablename = '{tableName.ToLowerInvariant()}'
+            WHERE i.tablename = {QuoteLiteral(tableName)}
             ORDER BY i.indexname;
             """;
 
@@ -334,11 +338,19 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
     public string JsonExtractNumeric(string column, string jsonPath)
         => $"CAST({BuildPgJsonExtract(column, jsonPath)} AS DOUBLE PRECISION)";
 
+    // jsonb_array_length / jsonb_array_elements raise "cannot ... of a scalar" on a JSON null (a null collection)
+    // or any other non-array, failing the whole query, so anything that is not an array counts as empty.
     public string JsonArrayLength(string column, string jsonPath)
-        => $"jsonb_array_length({column} #> {BuildPgPath(jsonPath)})";
+    {
+        var value = $"{column} #> {BuildPgPath(jsonPath)}";
+        return $"(CASE WHEN jsonb_typeof({value}) = 'array' THEN jsonb_array_length({value}) ELSE 0 END)";
+    }
 
     public string JsonEachFrom(string column, string jsonPath)
-        => $"jsonb_array_elements({column} #> {BuildPgPath(jsonPath)}) AS value";
+    {
+        var value = $"{column} #> {BuildPgPath(jsonPath)}";
+        return $"jsonb_array_elements(CASE WHEN jsonb_typeof({value}) = 'array' THEN {value} ELSE '[]'::jsonb END) AS value";
+    }
 
     public string JsonObject(IEnumerable<string> keyValuePairs)
         => $"jsonb_build_object({string.Join(", ", keyValuePairs)})";
@@ -497,7 +509,7 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
 
     static string ChannelName(string tableName) => $"ddb_{tableName}";
     static string QuoteIdent(string id) => "\"" + id.Replace("\"", "\"\"") + "\"";
-    static string QuoteLiteral(string s) => "'" + s.Replace("'", "''") + "'";
+    protected static string QuoteLiteral(string s) => "'" + s.Replace("'", "''") + "'";
 
     async Task EnsureChangeFeedTriggerAsync(string tableName, CancellationToken ct)
     {
@@ -750,14 +762,17 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
     public IReadOnlyList<string> BuildCreateComputedColumnSql(string tableName, string typeName, ComputedMapping mapping, string expressionSql)
     {
         var col = mapping.ColumnName;
+        var typeLiteral = QuoteLiteral(typeName);
         var statements = new List<string>
         {
             // PostgreSQL generated columns are STORED only; the type is declared (aligned with the cast the
-            // expression already applies). The immutable JSON expression is recomputed on write.
-            $"ALTER TABLE \"{tableName}\" ADD COLUMN IF NOT EXISTS {col} {PgComputedType(mapping.ResultType)} GENERATED ALWAYS AS ({expressionSql}) STORED;"
+            // expression already applies). The immutable JSON expression is recomputed on write — for its own type
+            // only: the table is shared, and another type with a same-named property of a different kind would
+            // otherwise fail the cast and with it every INSERT.
+            $"ALTER TABLE \"{tableName}\" ADD COLUMN IF NOT EXISTS {col} {PgComputedType(mapping.ResultType)} GENERATED ALWAYS AS (CASE WHEN TypeName = {typeLiteral} THEN {expressionSql} END) STORED;"
         };
         if (mapping.Indexed)
-            statements.Add($"CREATE INDEX IF NOT EXISTS idx_{col} ON \"{tableName}\" ({col}) WHERE TypeName = '{typeName}';");
+            statements.Add($"CREATE INDEX IF NOT EXISTS idx_{col} ON \"{tableName}\" ({col}) WHERE TypeName = {typeLiteral};");
         return statements;
     }
 
@@ -792,7 +807,7 @@ public class PostgreSqlDatabaseProvider : IDatabaseProvider
 
     public string BuildFullTextProbeSql(string tableName, string typeName)
         => $"SELECT 1 FROM information_schema.columns " +
-           $"WHERE table_name = '{tableName.ToLowerInvariant()}' AND column_name = '{FtsColumn(typeName)}';";
+           $"WHERE table_name = {QuoteLiteral(tableName)} AND column_name = '{FtsColumn(typeName)}';";
 
     /// <summary>Trigram mappings use <c>pg_trgm</c> (a GIN <c>gin_trgm_ops</c> index serving ILIKE substring tests).</summary>
     public virtual bool SupportsFullTextTrigram => true;

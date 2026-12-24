@@ -85,13 +85,18 @@ public static class DocumentEndpointExtensions
         string? storeName,
         string resource)
     {
-        foreach (var serviceType in requiredServices)
-        {
-            if (endpoints.ServiceProvider.GetService(serviceType) is null)
-                throw new InvalidOperationException(
-                    $"'{resource}' registers a Scope<{serviceType.Name}>(…) but no '{serviceType}' is registered. " +
-                    "A scope that cannot resolve its service refuses every request, so this is a startup error.");
-        }
+        // Asked of the container, not resolved from it: a Scope<TService> service is almost always scoped, and
+        // resolving it from the root provider would either throw (ValidateScopes, on by default in Development)
+        // or quietly create a root-lifetime instance that lives for the whole app.
+        var registrations = endpoints.ServiceProvider.GetService<IServiceProviderIsService>();
+        var missing = requiredServices.FirstOrDefault(serviceType => registrations is null
+            ? endpoints.ServiceProvider.GetService(serviceType) is null
+            : !registrations.IsService(serviceType));
+
+        if (missing is not null)
+            throw new InvalidOperationException(
+                $"'{resource}' registers a Scope<{missing.Name}>(…) but no '{missing}' is registered. " +
+                "A scope that cannot resolve its service refuses every request, so this is a startup error.");
 
         if (operations.HasFlag(DocumentEndpoints.Stream))
         {

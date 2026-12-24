@@ -32,7 +32,7 @@ if (demoMode)
     // needs the connection to be. Everything downstream treats it as an ordinary connection.
     builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
     {
-        [$"ConnectionStrings:{DemoMode.ConnectionName}"] = $"Data Source={databasePath}",
+        [$"ConnectionStrings:{DemoMode.ConnectionName}"] = DemoMode.ConnectionStringFor(databasePath),
         [$"Shiny:DocumentDb:{DemoMode.ConnectionName}:Provider"] = "Sqlite",
 
         // Read-only twice over: this makes the UI say so rather than offering buttons that fail,
@@ -94,11 +94,20 @@ if (!app.Environment.IsDevelopment())
 app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
 app.UseHttpsRedirection();
 
-// See the FrameAncestors note further down. Clearing the CSP directive through the render-mode option
-// is only half of it - the interactive server render mode also emits the older `X-Frame-Options:
-// SAMEORIGIN`, which has no directive to relax and would block a cross-origin embed on its own. There
-// is no option for that one, so it comes off here.
-if (!string.IsNullOrWhiteSpace(app.Configuration[Program.FrameAncestorsKey]))
+// See the FrameAncestors note further down. Setting the CSP directive through the render-mode option is
+// only half of it - the interactive server render mode also emits the older `X-Frame-Options:
+// SAMEORIGIN`, which has no allow-list form and would block the cross-origin embed on its own. It comes
+// off only when a usable frame-ancestors list replaces it; CSP frame-ancestors takes precedence over
+// X-Frame-Options in every current browser, so the embedders are still restricted to that list.
+var frameAncestors = Program.FrameAncestorsPolicy(app.Configuration[Program.FrameAncestorsKey]);
+if (!string.IsNullOrWhiteSpace(app.Configuration[Program.FrameAncestorsKey]) && frameAncestors is null)
+{
+    app.Logger.LogWarning(
+        "{Key} is set but not usable ('any', '*' and malformed sources are refused); the UI keeps refusing to be framed.",
+        Program.FrameAncestorsKey);
+}
+
+if (frameAncestors is not null)
 {
     app.Use(async (context, next) =>
     {
@@ -121,27 +130,15 @@ app.MapBlobEndpoints();
 // can embed the UI. That is the right default for a tool that can read and write your databases.
 //
 // The Docker Desktop extension is the case that needs it relaxed - it renders the running app in an
-// iframe inside its tab, which is a different origin. Opt in with
-// `ShinyDocDbMyAdmin__FrameAncestors`, whose value is used as the frame-ancestors policy verbatim -
-// or "any" / "*" to allow every embedder, which drops the directive entirely.
-//
-// "any" exists because "*" cannot always be delivered. Docker Desktop's extension SDK builds a shell
-// command line out of the arguments it is given and refuses anything `shell-quote` reads as an
-// operator - and a bare "*" is a glob. The two spellings mean the same thing; "any" is the one that
-// survives being passed as a container argument.
-var frameAncestors = app.Configuration[Program.FrameAncestorsKey];
-
+// iframe inside its tab, which is a different origin. Opt in with `ShinyDocDbMyAdmin__FrameAncestors`:
+// a list of CSP sources, separated by spaces or commas (commas because Docker Desktop's extension SDK
+// refuses an argument containing a space). "Any embedder" is deliberately not expressible - see
+// Program.FrameAncestorsPolicy.
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode(options =>
     {
-        if (!string.IsNullOrWhiteSpace(frameAncestors))
-        {
-            // "Allow anything" is expressed by having no directive at all - `frame-ancestors *` is
-            // legal but pointless, and dropping the header is what lets X-Frame-Options go with it.
-            options.ContentSecurityFrameAncestorsPolicy = Program.AllowsAnyFrameAncestor(frameAncestors)
-                ? null
-                : frameAncestors;
-        }
+        if (frameAncestors is not null)
+            options.ContentSecurityFrameAncestorsPolicy = frameAncestors;
     })
     .DisableAntiforgery();
 
@@ -156,9 +153,43 @@ public partial class Program
     public const string FrameAncestorsKey = "ShinyDocDbMyAdmin:FrameAncestors";
 
     /// <summary>
-    /// Whether a <see cref="FrameAncestorsKey"/> value means "any embedder". Two spellings for one
-    /// thing: "*" is the CSP idiom, "any" is what survives hosts that refuse a glob in an argument.
+    /// Turns a <see cref="FrameAncestorsKey"/> value into a CSP <c>frame-ancestors</c> source list, or null
+    /// when it is not usable - in which case Blazor's default refusal stays in force.
     /// </summary>
-    public static bool AllowsAnyFrameAncestor(string value) =>
-        value.Trim() is "*" || value.Trim().Equals("any", StringComparison.OrdinalIgnoreCase);
+    /// <remarks>
+    /// Sources may be separated by spaces or commas. <c>self</c> and <c>none</c> may be written with or
+    /// without their quotes. Each other source must be a scheme (<c>docker-desktop-extension:</c>) or a
+    /// scheme plus host and optional port (<c>http://localhost:3000</c>). <c>*</c>, <c>any</c>, wildcard
+    /// hosts, bare web schemes (<c>https:</c>) and anything carrying a quote or semicolon are refused outright: a page that can read and
+    /// write your databases must never be frameable by whatever site you happen to have open.
+    /// </remarks>
+    public static string? FrameAncestorsPolicy(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        var sources = value.Split([' ', ',', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var normalised = sources.Select(NormaliseFrameSource).ToList();
+
+        return normalised.Count == 0 || normalised.Any(s => s is null)
+            ? null
+            : string.Join(' ', normalised.Distinct(StringComparer.OrdinalIgnoreCase));
+    }
+
+    static string? NormaliseFrameSource(string source)
+    {
+        var bare = source.Trim('\'').ToLowerInvariant();
+        if (bare is "self" or "none")
+            return $"'{bare}'";
+
+        // A bare web scheme ("https:") would admit every site on the internet - "any" by another name.
+        var lowered = source.ToLowerInvariant();
+        if (lowered is "http:" or "https:" or "ws:" or "wss:" or "data:" or "blob:")
+            return null;
+
+        return FrameSourcePattern().IsMatch(source) ? lowered : null;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z][A-Za-z0-9+.\-]*:(//[A-Za-z0-9.\-]+(:[0-9]{1,5})?)?$")]
+    private static partial System.Text.RegularExpressions.Regex FrameSourcePattern();
 }

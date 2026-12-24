@@ -111,7 +111,7 @@ public sealed class UnsupportedProviderTests : IDisposable
     public async Task A_bundle_naming_a_removed_provider_is_refused_with_the_provider_named()
     {
         var profiles = this.Profiles();
-        var transfer = new ConnectionTransferService(profiles, this.Demo(), NullLogger<ConnectionTransferService>.Instance);
+        var transfer = new ConnectionTransferService(profiles, new ConnectionManager(profiles, NullLogger<ConnectionManager>.Instance), this.Demo(), NullLogger<ConnectionTransferService>.Instance);
 
         await profiles.Save(new ConnectionProfile { Name = "orders", Provider = ProviderKind.PostgreSql }, "Host=db", null, this.Ct);
         var json = ConnectionTransferService.Serialize(await transfer.Export(null, this.Ct))

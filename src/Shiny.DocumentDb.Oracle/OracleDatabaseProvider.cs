@@ -14,6 +14,20 @@ namespace Shiny.DocumentDb.Oracle;
 /// CLOBs; dynamic JSON path set/remove goes through helper PL/SQL functions because Oracle's
 /// JSON_TRANSFORM only accepts literal path expressions.
 /// </summary>
+/// <remarks>
+/// <para><b>Known limitations.</b></para>
+/// <list type="bullet">
+///   <item><b>Empty strings are NULL</b> to Oracle SQL. A comparison with a constant <c>""</c>
+///   (<c>Where(x =&gt; x.Name == "")</c> / <c>!= ""</c>) is translated to an exact <c>JSON_EXISTS</c> test and works;
+///   an empty string reached any other way (a projected value, a function result) reads as NULL.</item>
+///   <item><b>String values longer than 4000 characters</b> read as NULL in a query: <c>JSON_VALUE</c> returns
+///   <c>VARCHAR2(4000)</c> and, in its default lax mode, yields NULL for a longer value. Such a property does not
+///   match an equality or <c>Contains</c>/<c>StartsWith</c>/<c>EndsWith</c> filter, sorts as NULL, and projects as
+///   null. The default is kept so a query's extraction stays the exact expression a JSON index
+///   (<c>CreateIndexAsync</c>) is built on — and so the index can be used — and loading whole documents is not
+///   affected. (Null checks use <c>JSON_EXISTS</c> and are exact.)</item>
+/// </list>
+/// </remarks>
 public class OracleDatabaseProvider : IDatabaseProvider
 {
     readonly string connectionString;
@@ -453,13 +467,15 @@ public class OracleDatabaseProvider : IDatabaseProvider
         return $"JSON_VALUE({column}, '$.{jsonPath}')";
     }
 
+    // Lax mode treats a scalar as a one-element array, so a null collection would have size() 1 and unnest to one
+    // row. The type filter keeps only a real array; anything else is empty.
     public string JsonArrayLength(string column, string jsonPath)
-        => $"JSON_VALUE({column}, '$.{jsonPath}.size()' RETURNING NUMBER)";
+        => $"NVL(JSON_VALUE({column}, '$.{jsonPath}?(@.type() == \"array\").size()' RETURNING NUMBER), 0)";
 
     // Two projections of each element: jval carries JSON text for object elements
     // (JsonExtractElement reads into it), sval carries the unquoted scalar for primitive arrays
     public string JsonEachFrom(string column, string jsonPath)
-        => $"JSON_TABLE({column}, '$.{jsonPath}[*]' COLUMNS (jval CLOB FORMAT JSON PATH '$', sval VARCHAR2(4000) PATH '$')) jt";
+        => $"JSON_TABLE({column}, '$.{jsonPath}?(@.type() == \"array\")[*]' COLUMNS (jval CLOB FORMAT JSON PATH '$', sval VARCHAR2(4000) PATH '$')) jt";
 
     public string JsonObject(IEnumerable<string> keyValuePairs)
     {
@@ -481,10 +497,19 @@ public class OracleDatabaseProvider : IDatabaseProvider
 
     public string JsonFalse() => "FALSE";
 
+    // Tested by type rather than by comparing to null: `@ != null` is false for an object, and lax mode unwraps an
+    // array so `@ == null` holds for one that merely contains a null. type() looks at the value itself.
+    public string? JsonEmptyStringCheck(string column, string jsonPath, bool isEmpty)
+    {
+        var exists = $"JSON_EXISTS({column}, '$.{jsonPath}?(@ == \"\")')";
+        return isEmpty ? exists : $"NOT {exists}";
+    }
+
     public string JsonNullCheck(string column, string jsonPath, bool isNull)
-        => isNull
-            ? $"(NOT JSON_EXISTS({column}, '$.{jsonPath}') OR JSON_EXISTS({column}, '$.{jsonPath}?(@ == null)'))"
-            : $"JSON_EXISTS({column}, '$.{jsonPath}?(@ != null)')";
+    {
+        var isJsonNull = $"(NOT JSON_EXISTS({column}, '$.{jsonPath}') OR JSON_EXISTS({column}, '$.{jsonPath}?(@.type() == \"null\")'))";
+        return isNull ? isJsonNull : $"NOT {isJsonNull}";
+    }
 
     public string JsonEachPrimitiveValue => "sval";
 
@@ -674,8 +699,9 @@ public class OracleDatabaseProvider : IDatabaseProvider
         var col = mapping.ColumnName;
         var statements = new List<string>
         {
-            // Oracle virtual columns infer their type from the (already-cast) expression and are indexable.
-            $"ALTER TABLE \"{tableName}\" ADD ({col} AS ({expressionSql}))"
+            // Oracle virtual columns infer their type from the (already-cast) expression and are indexable. Like the
+            // other providers, the expression is scoped to its own type, since the table is shared by every type.
+            $"ALTER TABLE \"{tableName}\" ADD ({col} AS (CASE WHEN TypeName = '{typeName.Replace("'", "''")}' THEN {expressionSql} END))"
         };
         if (mapping.Indexed)
             statements.Add($"CREATE INDEX idx_{col} ON \"{tableName}\" ({col})");

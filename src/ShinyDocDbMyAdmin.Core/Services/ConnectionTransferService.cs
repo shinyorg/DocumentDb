@@ -57,6 +57,7 @@ public sealed record ImportOutcome(int Added, int Replaced, int Skipped, IReadOn
 /// </remarks>
 public sealed class ConnectionTransferService(
     ProfileStore profiles,
+    ConnectionManager connections,
     DemoMode demo,
     ILogger<ConnectionTransferService> logger)
 {
@@ -286,9 +287,16 @@ public sealed class ConnectionTransferService(
                         await this.Write(bundled, target, key, ct);
 
                         if (target is null)
+                        {
                             added++;
+                        }
                         else
+                        {
+                            // The cached handle carries the old profile - its read-only flag and key ring
+                            // included - so it goes, exactly as it does when the connection is edited by hand.
+                            connections.Evict(target.Id);
                             replaced++;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -319,29 +327,53 @@ public sealed class ConnectionTransferService(
     }
 
     /// <summary>Writes one bundled connection, plus its assistant settings and saved queries.</summary>
+    /// <remarks>
+    /// A secret the bundle does not carry is not a blank one. Without a passphrase every secret field is
+    /// null ("not exported"), and replacing a working connection with that must keep the credentials it
+    /// already has rather than saving an empty connection string over them. With a passphrase a null
+    /// password or API key means the source genuinely had none, so it is cleared.
+    /// </remarks>
     async Task Write(BundledConnection bundled, ConnectionProfile? target, byte[]? key, CancellationToken ct)
     {
         var profile = target ?? new ConnectionProfile();
+        var keepConnectionString = target is not null && (key is null || bundled.ConnectionString is null);
+        var keepPassword = target is not null && key is null;
+
+        // Read before the profile is touched: the reveals unwrap what is stored on it now.
+        var connectionString = keepConnectionString
+            ? profiles.RevealConnectionString(target!)
+            : key is null ? "" : Reveal(bundled.ConnectionString, key);
+        var password = keepPassword
+            ? profiles.RevealPassword(target!)
+            : key is null ? null : Reveal(bundled.Password, key);
+
+        // The key ring is not in the bundle, so a replaced connection keeps its own. It has to go back in
+        // as plaintext: the profile came from List(), where the ring is already wrapped, and Save wraps
+        // whatever it is given - passing it through untouched would wrap it twice.
+        if (target is not null)
+            profile.EncryptionKeys = [.. profiles.RevealEncryptionKeys(target)];
+
         profile.Name = bundled.Name;
         profile.Provider = bundled.Provider;
         profile.ReadOnly = bundled.ReadOnly;
 
         // The uploaded file itself is not in the bundle - it is a database, not a setting - so the
-        // reference is dropped rather than left pointing at nothing.
-        profile.UploadedFileName = null;
+        // reference is dropped rather than left pointing at nothing. Unless the connection string is the
+        // target's own, in which case so is the file it points at.
+        if (!keepConnectionString)
+            profile.UploadedFileName = null;
 
-        await profiles.Save(
-            profile,
-            key is null ? "" : Reveal(bundled.ConnectionString, key),
-            key is null ? null : Reveal(bundled.Password, key),
-            ct);
+        await profiles.Save(profile, connectionString, password, ct);
 
         // A host that configured the assistant owns it, so an imported one is dropped rather than
         // failing the whole import - the connection itself is still worth landing.
         if (bundled.Ai is { } ai && !profiles.IsAiProvided(profile.Id))
         {
-            var settings = await profiles.GetAiSettings(profile.Id, ct)
-                           ?? new AiConnectionSettings { ProfileId = profile.Id };
+            var existing = await profiles.GetAiSettings(profile.Id, ct);
+            var settings = existing ?? new AiConnectionSettings { ProfileId = profile.Id };
+            var apiKey = key is null
+                ? existing is null ? null : profiles.RevealApiKey(existing)
+                : Reveal(ai.ApiKey, key);
 
             settings.Provider = ai.Provider;
             settings.Model = ai.Model;
@@ -351,7 +383,7 @@ public sealed class ConnectionTransferService(
             settings.AllowUpdate = ai.AllowUpdate;
             settings.AllowDelete = ai.AllowDelete;
 
-            await profiles.SaveAiSettings(settings, key is null ? null : Reveal(ai.ApiKey, key), ct);
+            await profiles.SaveAiSettings(settings, apiKey, ct);
         }
 
         foreach (var query in bundled.SavedQueries)
@@ -378,9 +410,11 @@ public sealed class ConnectionTransferService(
         {
             var candidate = DeriveKey(passphrase, Convert.FromBase64String(bundle.Salt));
 
+            // Empty values are skipped: Protect writes "" for a blank secret, and "" is not ciphertext,
+            // so probing with it would report every passphrase as wrong.
             var probe = bundle.Connections
-                .Select(c => c.ConnectionString ?? c.Password ?? c.Ai?.ApiKey)
-                .FirstOrDefault(v => v is not null);
+                .SelectMany(c => new[] { c.ConnectionString, c.Password, c.Ai?.ApiKey })
+                .FirstOrDefault(v => !string.IsNullOrEmpty(v));
 
             // AES-GCM authenticates, so a wrong key fails the tag check rather than returning junk -
             // which is what makes this a reliable test rather than a guess.

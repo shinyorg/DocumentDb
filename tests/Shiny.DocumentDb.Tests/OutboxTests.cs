@@ -450,6 +450,37 @@ public class OutboxTests : IDisposable
         Assert.Equal(2, stuck.Count(m => m.Attempts == 0));
     }
 
+    [Fact]
+    public async Task OrderedPartitions_AFailedMessageStillBlocksItsPartitionOnTheNextPass()
+    {
+        using var store = this.CreateStore();
+        await using (var session = store.OpenSession())
+        {
+            for (var i = 0; i < 3; i++)
+                session.Enqueue(new OrderPlaced($"bad{i}", i), partitionKey: "bad");
+            session.Enqueue(new OrderPlaced("free", 0), partitionKey: "free");
+            await session.SaveChanges();
+        }
+
+        var dispatcher = new RecordingDispatcher
+        {
+            OnDispatch = m => m.PartitionKey == "bad" ? throw new InvalidOperationException("poison") : Task.CompletedTask
+        };
+        var runner = new OutboxRunner(store, dispatcher, Fast(o => o.OrderedPartitions = true));
+        await runner.DrainOnce();
+
+        // Regression: the failed head was pushed out by its backoff, so the next pass saw bad1 as the oldest
+        // candidate of its partition and delivered it ahead of bad0.
+        await runner.DrainOnce();
+
+        var attempted = dispatcher.Attempted
+            .Where(m => m.PartitionKey == "bad")
+            .Select(m => JsonNode.Parse(m.Payload)!["orderId"]!.GetValue<string>())
+            .ToArray();
+        Assert.Equal(["bad0"], attempted);
+        Assert.Single(dispatcher.Delivered, m => m.PartitionKey == "free");
+    }
+
     // ── Retention ───────────────────────────────────────────────────────
 
     [Fact]

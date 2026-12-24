@@ -10,7 +10,13 @@ namespace ShinyDocDbMyAdmin.Services;
 /// the embedded engines (SQLite, SQLCipher) lock the file while a connection is open, and an admin
 /// tool has no business holding that lock between clicks.
 /// </summary>
-public sealed class AdminConnection(ResolvedProfile profile, IDatabaseProvider provider) : IDisposable
+/// <remarks>
+/// Deliberately not <see cref="IDisposable"/>. It holds no connection between operations, and its gate is
+/// a <see cref="SemaphoreSlim"/> whose wait handle is never asked for, so there is nothing unmanaged to
+/// release - while disposing it would throw <see cref="ObjectDisposedException"/> at whichever operation
+/// was still holding or waiting on it when the profile was edited and the cache entry evicted.
+/// </remarks>
+public sealed class AdminConnection(ResolvedProfile profile, IDatabaseProvider provider)
 {
     readonly SemaphoreSlim gate = new(1, 1);
 
@@ -43,8 +49,6 @@ public sealed class AdminConnection(ResolvedProfile profile, IDatabaseProvider p
         if (this.Profile.ReadOnly)
             throw new InvalidOperationException($"Connection '{this.Profile.Name}' is marked read-only.");
     }
-
-    public void Dispose() => this.gate.Dispose();
 }
 
 /// <summary>Caches one <see cref="AdminConnection"/> per profile and rebuilds it when the profile changes.</summary>
@@ -60,8 +64,7 @@ public sealed class ConnectionManager(ProfileStore profiles, ILogger<ConnectionM
         var resolved = await profiles.ResolveById(profileId, ct)
                        ?? throw new InvalidOperationException($"Connection '{profileId}' no longer exists.");
 
-        // Re-created whenever any input to the provider changes, so an edited profile takes effect at once.
-        var fingerprint = $"{resolved.Provider}|{resolved.ConnectionString}|{resolved.Password}";
+        var fingerprint = Fingerprint(resolved);
 
         await this.gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -71,7 +74,7 @@ public sealed class ConnectionManager(ProfileStore profiles, ILogger<ConnectionM
                 if (entry.Fingerprint == fingerprint)
                     return entry.Connection;
 
-                entry.Connection.Dispose();
+                // Dropped, not disposed: an operation already running on it finishes on the old handle.
                 this.cache.Remove(profileId);
             }
 
@@ -87,13 +90,30 @@ public sealed class ConnectionManager(ProfileStore profiles, ILogger<ConnectionM
         }
     }
 
+    /// <summary>
+    /// Re-created whenever anything the cached handle carries changes - the provider inputs, and the
+    /// security-relevant flags read off <see cref="AdminConnection.Profile"/> (read-only, the data-key
+    /// ring) - so an edited or imported profile takes effect at once rather than at the next restart.
+    /// </summary>
+    static string Fingerprint(ResolvedProfile resolved)
+        => string.Join('|',
+            resolved.Provider,
+            resolved.ConnectionString,
+            resolved.Password,
+            resolved.FilePath,
+            resolved.ReadOnly,
+            string.Join(',', resolved.Profile.EncryptionKeys.Select(k => $"{k.KeyId}={k.Key}")));
+
+    /// <summary>
+    /// Forgets the cached handle so the next <see cref="Open"/> rebuilds it. An operation already running
+    /// on the old handle is left to finish - see <see cref="AdminConnection"/> for why nothing is disposed.
+    /// </summary>
     public void Evict(string profileId)
     {
         this.gate.Wait();
         try
         {
-            if (this.cache.Remove(profileId, out var entry))
-                entry.Connection.Dispose();
+            this.cache.Remove(profileId);
         }
         finally
         {
@@ -103,9 +123,6 @@ public sealed class ConnectionManager(ProfileStore profiles, ILogger<ConnectionM
 
     public void Dispose()
     {
-        foreach (var entry in this.cache.Values)
-            entry.Connection.Dispose();
-
         this.cache.Clear();
         this.gate.Dispose();
     }

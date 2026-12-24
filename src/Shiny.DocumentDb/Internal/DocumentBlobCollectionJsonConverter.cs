@@ -8,12 +8,22 @@ namespace Shiny.DocumentDb.Internal;
 /// goes through <see cref="DocumentBlobJsonConverter"/>, so payloads never reach the document body.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Elements are written with the store's own <see cref="JsonSerializerOptions"/> (naming policy, null
+/// handling) — exactly like a single <see cref="DocumentBlob"/> property — so a query over
+/// <c>x.Files.Any(f =&gt; f.Length &gt; n)</c> targets the stored member names. Reads are case-insensitive,
+/// so bodies written before this (PascalCase element members) still load.
+/// </para>
+/// <para>
 /// Public with a public parameterless constructor because <c>DocumentSerialization.Generated</c> emits
 /// <c>new DocumentBlobCollectionJsonConverter()</c> into the consuming assembly's metadata resolver — where,
 /// without the type-level converter, a non-<c>List&lt;T&gt;</c> collection would otherwise be rejected outright.
+/// </para>
 /// </remarks>
 public sealed class DocumentBlobCollectionJsonConverter : JsonConverter<DocumentBlobCollection>
 {
+    static readonly DocumentBlobJsonConverter BlobConverter = new();
+
     public override DocumentBlobCollection? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
         if (reader.TokenType == JsonTokenType.Null)
@@ -24,7 +34,7 @@ public sealed class DocumentBlobCollectionJsonConverter : JsonConverter<Document
         var collection = new DocumentBlobCollection();
         while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
         {
-            var blob = JsonSerializer.Deserialize(ref reader, DocumentDbJsonContext.Default.DocumentBlob);
+            var blob = BlobConverter.Read(ref reader, typeof(DocumentBlob), options);
             if (blob != null)
                 collection.Add(blob);
         }
@@ -35,7 +45,7 @@ public sealed class DocumentBlobCollectionJsonConverter : JsonConverter<Document
     {
         writer.WriteStartArray();
         foreach (var blob in value)
-            JsonSerializer.Serialize(writer, blob, DocumentDbJsonContext.Default.DocumentBlob);
+            BlobConverter.Write(writer, blob, options);
         writer.WriteEndArray();
     }
 }

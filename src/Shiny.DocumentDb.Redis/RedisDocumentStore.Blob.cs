@@ -17,7 +17,7 @@ public partial class RedisDocumentStore : IBlobDocumentStore
 
     string BlobKey(string typeName, string id, string key) => $"{this.keyPrefix}blob:{typeName}:{id}:{key}";
     string BlobSetKey(string typeName, string id) => $"{this.keyPrefix}blobset:{typeName}:{id}";
-    string BlobSetScanPattern(string typeName) => $"{this.keyPrefix}blobset:{typeName}:*";
+    string BlobSetScanPattern(string typeName) => $"{EscapeGlob(this.keyPrefix)}blobset:{EscapeGlob(typeName)}:*";
 
     IReadOnlyList<PreparedBlobRow> PrepareBlobs<T>(T document) where T : class
         => BlobSupport.Prepare(this.BlobMappings<T>(), this.MaxBlobSize, document);
@@ -139,11 +139,10 @@ public partial class RedisDocumentStore : IBlobDocumentStore
 
         var typeName = this.ResolveTypeName<T>();
         var prefix = $"{this.keyPrefix}blobset:{typeName}:";
-        var server = this.GetServer();
         var removed = 0;
-        await foreach (var setKey in server.KeysAsync(database: this.db.Database, pattern: this.BlobSetScanPattern(typeName)).WithCancellation(cancellationToken).ConfigureAwait(false))
+        foreach (var setKey in await this.ScanPatternAsync(this.BlobSetScanPattern(typeName), cancellationToken).ConfigureAwait(false))
         {
-            var id = ((string)setKey!)[prefix.Length..];
+            var id = setKey[prefix.Length..];
             if (!await this.db.KeyExistsAsync(this.DocKey(typeName, id)).ConfigureAwait(false))
             {
                 await this.DeleteBlobsForDocAsync(typeName, id).ConfigureAwait(false);

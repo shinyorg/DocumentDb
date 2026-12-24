@@ -50,7 +50,9 @@ public interface IDocumentBackup
 /// A pre-shaped row for bulk import. <see cref="Data"/> is raw UTF-8 JSON, bound verbatim into the document
 /// <c>Data</c> column — it is never parsed into a CLR type. <see cref="CreatedAt"/> / <see cref="UpdatedAt"/>
 /// are optional: when supplied (e.g. from an exported v2 backup) the Insert path preserves them; when null the
-/// import stamps the current time, matching the original v1 behavior.
+/// import stamps the current time, matching the original v1 behavior. <see cref="TenantId"/> is the shared-table
+/// tenant the row belongs to; a relational store with multi-tenancy enabled writes it back verbatim (null leaves the
+/// row untenanted, as before).
 /// </summary>
 public readonly record struct RawDocument(
     string Id,
@@ -58,7 +60,8 @@ public readonly record struct RawDocument(
     ReadOnlyMemory<byte> Data,
     DateTimeOffset? CreatedAt = null,
     DateTimeOffset? UpdatedAt = null,
-    IReadOnlyList<RawBlob>? Blobs = null);
+    IReadOnlyList<RawBlob>? Blobs = null,
+    string? TenantId = null);
 
 /// <summary>
 /// A blob payload carried inline with its document in a v2 backup, restored to the document's sidecar table.
@@ -75,13 +78,15 @@ public readonly record struct RawBlob(
 
 /// <summary>A type-homogeneous insert row handed to <c>IDatabaseProvider.BulkCopyInsertAsync</c>. The body
 /// is raw JSON as a string (already decoded by the engine). <see cref="CreatedAt"/> / <see cref="UpdatedAt"/>
-/// carry the exported timestamps for the Insert path when present (null → stamp now).</summary>
+/// carry the exported timestamps for the Insert path when present (null → stamp now). <see cref="TenantId"/> is
+/// the row's shared-table tenant, restored by the store after the chunk is written.</summary>
 public readonly record struct RawBulkRow(
     string Id,
     string Data,
     DateTimeOffset? CreatedAt = null,
     DateTimeOffset? UpdatedAt = null,
-    IReadOnlyList<RawBlob>? Blobs = null);
+    IReadOnlyList<RawBlob>? Blobs = null,
+    string? TenantId = null);
 
 /// <summary>How an imported row resolves a collision with an existing document of the same Id + type.</summary>
 public enum BulkWriteMode
@@ -166,6 +171,9 @@ internal sealed class BackupRecord
     // v2 (optional): the document's blob payloads, base64 inline. Absent in a v1 backup or a metadata-only
     // export, in which case no sidecar rows are restored.
     [JsonPropertyName("blobs")] public List<BackupBlobRecord>? Blobs { get; set; }
+
+    // Optional: the shared-table tenant the document belongs to. Written only by a multi-tenant relational store.
+    [JsonPropertyName("tenantId")] public string? TenantId { get; set; }
 }
 
 /// <summary>One blob payload inside a <see cref="BackupRecord"/>. <c>data</c> is base64.</summary>

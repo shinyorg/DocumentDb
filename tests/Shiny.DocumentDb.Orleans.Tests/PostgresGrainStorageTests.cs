@@ -10,10 +10,11 @@ public class PostgresGrainStorageTests(PostgresFixture fixture) : GrainStorageTe
 {
     static readonly IServiceProvider EmptyServices = new ServiceCollection().BuildServiceProvider();
 
-    protected override DocumentDbGrainStorage CreateStorage()
+    protected override DocumentDbGrainStorage CreateStorage(bool deleteStateOnClear = true)
     {
         var options = new DocumentDbGrainStorageOptions
         {
+            DeleteStateOnClear = deleteStateOnClear,
             DatabaseProvider = new PostgreSqlDatabaseProvider(fixture.Container.GetConnectionString()),
             TableName = "orleans_" + Guid.NewGuid().ToString("N")
         };

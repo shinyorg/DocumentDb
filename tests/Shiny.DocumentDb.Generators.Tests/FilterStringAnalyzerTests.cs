@@ -20,6 +20,7 @@ public class FilterStringAnalyzerTests
         public class User : BaseDoc
         {
             public string Name { get; set; } = "";
+            public string FirstName { get; set; } = "";
             public int Age { get; set; }
             public int? Score { get; set; }
             [JsonPropertyName("mail")] public string? Email { get; set; }
@@ -135,5 +136,44 @@ public class FilterStringAnalyzerTests
             var dynamic = "nope == " + age;
             q.Where(dynamic);
             """));
+    }
+
+    [Fact]
+    public void Placeholder_index_that_overflows_an_int_is_out_of_range_not_an_analyzer_crash()
+    {
+        var diagnostics = Analyze("""var f = CompiledFilter.Create<User, int>("age >= {99999999999}");""");
+
+        Assert.DoesNotContain(diagnostics, d => d.Id == "AD0001");
+        var d = Assert.Single(diagnostics);
+        Assert.Equal("DDB013", d.Id);
+        Assert.Contains("{99999999999}", d.GetMessage());
+    }
+
+    [Fact]
+    public void Names_rewritten_by_a_naming_policy_are_not_flagged()
+    {
+        // SnakeCaseLower / SnakeCaseUpper JSON names of FirstName bind at run time.
+        Assert.Empty(Analyze("""
+            q.Where("first_name == 'a'");
+            q.Where("FIRST_NAME == 'a' and home.city == 'b'");
+            """));
+
+        // Separators alone don't make an unknown name valid.
+        var d = Assert.Single(Analyze("""q.Where("last_name == 'a'");"""));
+        Assert.Equal("DDB010", d.Id);
+    }
+
+    [Fact]
+    public void First_and_Single_string_shorthands_are_checked()
+    {
+        var diagnostics = Analyze("""
+            _ = q.First("nope == 1");
+            _ = q.FirstOrDefault("Age > 1");
+            _ = q.Single("missing == 1");
+            _ = q.SingleOrDefault("alsoMissing == 1");
+            """);
+
+        Assert.Equal(["nope", "missing", "alsoMissing"], diagnostics.Select(d => d.GetMessage().Split('\'')[1]).ToArray());
+        Assert.All(diagnostics, d => Assert.Equal("DDB010", d.Id));
     }
 }

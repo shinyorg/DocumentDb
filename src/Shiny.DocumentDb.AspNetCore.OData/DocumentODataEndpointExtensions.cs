@@ -67,6 +67,10 @@ public static class DocumentODataEndpointExtensions
             {
                 return Results.Problem(ex.Message, statusCode: StatusCodes.Status400BadRequest);
             }
+            catch (ArgumentException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: StatusCodes.Status400BadRequest);
+            }
 
             try
             {
@@ -81,6 +85,12 @@ public static class DocumentODataEndpointExtensions
             catch (NotSupportedException ex)
             {
                 return Results.Problem(ex.Message, statusCode: StatusCodes.Status501NotImplemented);
+            }
+            catch (ArgumentException ex)
+            {
+                // A filter literal that does not fit its property, an ordered comparison on text, an unknown
+                // $select/$orderby path: the caller's malformed query, not a server fault.
+                return Results.Problem(ex.Message, statusCode: StatusCodes.Status400BadRequest);
             }
         });
     }

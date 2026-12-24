@@ -53,7 +53,7 @@ public sealed class DocumentDbQueueAdapterFactory : IQueueAdapterFactory
             // The checkpoint deliberately has no version property. There is exactly one pulling agent per
             // queue, so there is nothing to race with, and optimistic concurrency here would only produce
             // spurious conflicts on a row whose whole purpose is to be overwritten.
-        });
+        }, "stream provider");   // the sequence row is row-locked, not CASed, so no version mapping is required
 
         EnsureSupportedBackend(this.store);
 

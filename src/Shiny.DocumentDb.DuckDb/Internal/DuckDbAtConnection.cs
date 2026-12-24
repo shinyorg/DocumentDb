@@ -1,7 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
-using System.Text.RegularExpressions;
+using System.Text;
 using DuckDB.NET.Data;
 
 namespace Shiny.DocumentDb.DuckDb.Internal;
@@ -55,8 +55,6 @@ internal sealed class DuckDbAtConnection : DbConnection
 
 internal sealed class DuckDbAtCommand : DbCommand
 {
-    static readonly Regex AtParamRegex = new(@"@([A-Za-z_][A-Za-z0-9_]*)", RegexOptions.Compiled);
-
     readonly DuckDBCommand inner;
     readonly DuckDbAtConnection owner;
     string commandText = string.Empty;
@@ -136,7 +134,7 @@ internal sealed class DuckDbAtCommand : DbCommand
 
     void SyncToInner()
     {
-        this.inner.CommandText = AtParamRegex.Replace(this.commandText, "$$$1");
+        this.inner.CommandText = RewritePlaceholders(this.commandText);
         foreach (DbParameter p in this.inner.Parameters)
         {
             if (p.ParameterName.StartsWith('@'))
@@ -149,6 +147,72 @@ internal sealed class DuckDbAtCommand : DbCommand
                 p.Value = dto.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "+00";
         }
     }
+
+    // Turns each @name placeholder into $name, leaving alone anything that only looks like one inside a string
+    // literal ('a@acme.com'), a quoted identifier or a comment.
+    internal static string RewritePlaceholders(string sql)
+    {
+        var sb = new StringBuilder(sql.Length);
+        var i = 0;
+        while (i < sql.Length)
+        {
+            var end = SkipQuoted(sql, i);
+            if (end > i)
+            {
+                sb.Append(sql, i, end - i);
+                i = end;
+            }
+            else if (sql[i] == '@' && i + 1 < sql.Length && IsIdentifierStart(sql[i + 1]) && (i == 0 || !IsIdentifierPart(sql[i - 1])))
+            {
+                sb.Append('$');
+                i++;
+            }
+            else
+            {
+                sb.Append(sql[i]);
+                i++;
+            }
+        }
+        return sb.ToString();
+    }
+
+    // The index just past the literal, quoted identifier or comment starting at `start`, or `start` itself when none
+    // starts there. An unterminated one runs to the end of the text.
+    static int SkipQuoted(string sql, int start)
+    {
+        var c = sql[start];
+        var next = start + 1 < sql.Length ? sql[start + 1] : '\0';
+
+        if (c == '-' && next == '-')
+        {
+            var eol = sql.IndexOf('\n', start);
+            return eol < 0 ? sql.Length : eol;
+        }
+        if (c == '/' && next == '*')
+        {
+            var close = sql.IndexOf("*/", start + 2, StringComparison.Ordinal);
+            return close < 0 ? sql.Length : close + 2;
+        }
+        if (c is '\'' or '"')
+        {
+            // A doubled quote is an escaped quote inside the literal, not its end.
+            var i = start + 1;
+            while (i < sql.Length)
+            {
+                if (sql[i] == c && i + 1 < sql.Length && sql[i + 1] == c)
+                    i += 2;
+                else if (sql[i] == c)
+                    return i + 1;
+                else
+                    i++;
+            }
+            return sql.Length;
+        }
+        return start;
+    }
+
+    static bool IsIdentifierStart(char c) => char.IsAsciiLetter(c) || c == '_';
+    static bool IsIdentifierPart(char c) => char.IsAsciiLetterOrDigit(c) || c == '_';
 
     protected override void Dispose(bool disposing)
     {

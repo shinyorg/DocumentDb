@@ -49,17 +49,33 @@ public partial class IndexedDbDocumentStore
 
     async Task WriteUniqueAsync<T>(string storeName, string typeName, UniqueWriteOp[] ops) where T : class
     {
-        var outcome = await IndexedDbJsInterop.WriteDocuments(storeName, JsonSerializer.Serialize(ops, IndexedDbInteropJsonContext.Default.UniqueWriteOpArray));
-        if (outcome == "ok")
+        if (await this.TryWriteUniqueAsync<T>(storeName, typeName, ops))
             return;
+        throw this.StaleWrite(typeName, ops[0]);
+    }
+
+    // The reservation-checked write; false when an op's stored body no longer matched (a stale compare-and-set),
+    // a UniqueConstraintException when a claim is held by another document.
+    async Task<bool> TryWriteUniqueAsync<T>(string storeName, string typeName, UniqueWriteOp[] ops) where T : class
+    {
+        var outcome = await IndexedDbJsInterop.WriteDocuments(this.options.DatabaseName, storeName, JsonSerializer.Serialize(ops, IndexedDbInteropJsonContext.Default.UniqueWriteOpArray));
+        if (outcome == "ok")
+            return true;
 
         var parts = outcome.Split(':', 3);
         var op = ops[int.Parse(parts[1], CultureInfo.InvariantCulture)];
-        var id = op.Key[(typeName.Length + 1)..];
         if (parts[0] == "unique")
-            throw new UniqueConstraintException(typeName, this.options.Mappings.ResolveUniqueIndexes(typeof(T)).First(m => m.Name == parts[2]), id);
+            throw new UniqueConstraintException(typeName, this.options.Mappings.ResolveUniqueIndexes(typeof(T)).First(m => m.Name == parts[2]), op.Key[(typeName.Length + 1)..]);
 
-        throw op.ExpectedData == null
+        if (ops.Length == 1)
+            return false;
+        throw this.StaleWrite(typeName, op);
+    }
+
+    Exception StaleWrite(string typeName, UniqueWriteOp op)
+    {
+        var id = op.Key[(typeName.Length + 1)..];
+        return op.ExpectedData == null
             ? new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.")
             : new InvalidOperationException($"Document '{id}' of type '{typeName}' changed while it was being written. Retry the write.");
     }
@@ -68,15 +84,15 @@ public partial class IndexedDbDocumentStore
     Task PutRecordAsync<T>(string storeName, string typeName, string? storedData, DocumentRecord record, JsonTypeInfo<T>? typeInfo) where T : class
         => this.HasUniqueIndexes<T>()
             ? this.WriteUniqueAsync<T>(storeName, typeName, [this.UniqueOp(typeName, record.Key, storedData, record, typeInfo)])
-            : IndexedDbJsInterop.Put(storeName, SerializeRecord(record));
+            : IndexedDbJsInterop.Put(this.options.DatabaseName, storeName, SerializeRecord(record));
 
     // Delete a single record, releasing its reservations in the same transaction when the type has unique indexes.
     async Task<bool> RemoveRecordAsync<T>(string storeName, string typeName, string key) where T : class
     {
         if (!this.HasUniqueIndexes<T>())
-            return await IndexedDbJsInterop.Remove(storeName, key);
+            return await IndexedDbJsInterop.Remove(this.options.DatabaseName, storeName, key);
 
-        var storedJson = await IndexedDbJsInterop.Get(storeName, key);
+        var storedJson = await IndexedDbJsInterop.Get(this.options.DatabaseName, storeName, key);
         if (storedJson == null)
             return false;
 

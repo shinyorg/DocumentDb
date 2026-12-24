@@ -7,6 +7,9 @@ namespace Shiny.DocumentDb.Generators;
 
 sealed record ContextModel(
     string? Namespace,
+    EquatableArray<string> ContainingTypes,   // outermost first, e.g. "partial class Outer"
+    string ContainerPrefix,                   // "" for a top-level context, "Outer_" when nested in Outer
+    string QualifiedName,                     // "Outer.Name" — the context's name relative to its namespace
     string Name,
     string Accessibility,
     bool HasStoreConstructor,
@@ -18,11 +21,15 @@ sealed record ContextModel(
 )
 {
     public string HintName =>
-        (this.Namespace == null ? this.Name : this.Namespace + "." + this.Name) + ".DocumentContext.g.cs";
+        (this.Namespace == null ? this.QualifiedName : this.Namespace + "." + this.QualifiedName) + ".DocumentContext.g.cs";
 
     public bool HasGenerated => this.GeneratedMetadata.Count > 0;
 
-    public string ResolverName => this.Name + "GeneratedResolver";
+    public string ResolverName => this.ContainerPrefix + this.Name + "GeneratedResolver";
+
+    public string RegistrationName => this.ContainerPrefix + this.Name + "Registration";
+
+    public string GlobalName => "global::" + (this.Namespace == null ? this.QualifiedName : this.Namespace + "." + this.QualifiedName);
 }
 
 sealed record DocumentDecl(
@@ -50,7 +57,8 @@ sealed record MetaProp(
     string ClrName,
     string? JsonName,         // explicit [JsonPropertyName], else null (naming policy applies)
     string PropTypeFullName,  // TProp generic for Prop<>
-    string OwnerFullName
+    string OwnerFullName,
+    bool OwnerIsValueType     // struct owner: the setter must write through the box (Unsafe.Unbox), not a copy
 );
 
 sealed record DiagInfo

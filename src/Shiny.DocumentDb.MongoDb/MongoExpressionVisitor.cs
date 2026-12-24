@@ -144,6 +144,11 @@ internal static class MongoExpressionVisitor
         else if (value is DateTime or DateTimeOffset)
             value = BodyDateString(value);
 
+        // An ordering comparison against null is false for every row in C# (a lifted int? > null is never true), so it
+        // matches nothing — never MongoDB's type-bracketed $gt/$lte null, which would match null or missing fields.
+        if (value == null && expr.NodeType is ExpressionType.GreaterThan or ExpressionType.GreaterThanOrEqual or ExpressionType.LessThan or ExpressionType.LessThanOrEqual)
+            return fb.In(MongoFields.Id, Array.Empty<BsonValue>());
+
         var bsonValue = ToBsonValue(value);
 
         return expr.NodeType switch
@@ -219,11 +224,14 @@ internal static class MongoExpressionVisitor
             var field = ResolveField(expr.Object!, jsonOptions, typeInfo, fieldPrefix);
             var argValue = EvaluateExpression(expr.Arguments[0])?.ToString() ?? string.Empty;
             var escaped = System.Text.RegularExpressions.Regex.Escape(argValue);
+            // Contains/StartsWith/EndsWith(value, StringComparison.*IgnoreCase) and StartsWith/EndsWith(value, true,
+            // culture) match case-insensitively — the regex's 'i' option — as they do in C# and on every provider.
+            var options = IgnoresCase(expr) ? "i" : "";
             return methodName switch
             {
-                "Contains" => fb.Regex(field, new BsonRegularExpression(escaped)),
-                "StartsWith" => fb.Regex(field, new BsonRegularExpression("^" + escaped)),
-                "EndsWith" => fb.Regex(field, new BsonRegularExpression(escaped + "$")),
+                "Contains" => fb.Regex(field, new BsonRegularExpression(escaped, options)),
+                "StartsWith" => fb.Regex(field, new BsonRegularExpression("^" + escaped, options)),
+                "EndsWith" => fb.Regex(field, new BsonRegularExpression(escaped + "$", options)),
                 _ => throw new NotSupportedException($"String method '{methodName}' is not supported in MongoDB queries.")
             };
         }
@@ -379,9 +387,16 @@ internal static class MongoExpressionVisitor
     {
         var propertyName = member.Member.Name;
 
-        if (typeInfo != null)
+        // The type info of the member's owner: the root's for a top-level member, otherwise the nested type's
+        // (when the options can resolve it), so a [JsonPropertyName] on a nested property is honoured too.
+        var ownerType = member.Expression?.Type;
+        var ownerInfo = typeInfo;
+        if (ownerType != null && typeInfo?.Type != ownerType)
+            ownerInfo = jsonOptions.TryGetTypeInfo(ownerType, out var nested) ? nested : typeInfo;
+
+        if (ownerInfo != null)
         {
-            foreach (var prop in typeInfo.Properties)
+            foreach (var prop in ownerInfo.Properties)
             {
                 if (prop.AttributeProvider is System.Reflection.MemberInfo mi && mi.Name == propertyName)
                     return prop.Name;
@@ -590,6 +605,34 @@ internal static class MongoExpressionVisitor
         return value;
     }
 
+    // The comparison argument of a string Contains / StartsWith / EndsWith: a StringComparison, or the ignoreCase flag
+    // of the (value, bool, CultureInfo) overload. It must be a constant (or a captured value) — it picks the operator.
+    static bool IgnoresCase(MethodCallExpression expr)
+    {
+        if (expr.Arguments.Count < 2)
+            return false;
+
+        var arg = expr.Arguments[1];
+        if (arg.Type != typeof(StringComparison) && arg.Type != typeof(bool))
+            return false;
+
+        object? value;
+        try
+        {
+            value = EvaluateExpression(arg);
+        }
+        catch (Exception ex) when (ex is not NotSupportedException)
+        {
+            throw new NotSupportedException($"The comparison argument of string.{expr.Method.Name} must be a constant: {arg}", ex);
+        }
+        return value switch
+        {
+            StringComparison c => c is StringComparison.OrdinalIgnoreCase or StringComparison.CurrentCultureIgnoreCase or StringComparison.InvariantCultureIgnoreCase,
+            bool b => b,
+            _ => false
+        };
+    }
+
     static string? ToEnumJsonString(object? value, Type enumType, JsonSerializerOptions jsonOptions)
     {
         if (value == null)
@@ -616,7 +659,10 @@ internal static class MongoExpressionVisitor
         long l => new BsonInt64(l),
         double d => new BsonDouble(d),
         float f => new BsonDouble(f),
-        decimal m => new BsonDecimal128(m),
+        // A document body is stored through BsonDocument.Parse(json), which reads every JSON number with a fraction
+        // as a BSON double — so a decimal constant binds as a double too. Bound as Decimal128 it would compare against
+        // the double's binary expansion (0.1m != 0.1d) and never match.
+        decimal m => new BsonDouble((double)m),
         DateTime dt => new BsonDateTime(dt),
         DateTimeOffset dto => new BsonDateTime(dto.UtcDateTime),
         Guid g => new BsonString(g.ToString()),

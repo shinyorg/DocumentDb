@@ -28,6 +28,10 @@ static class FilterTemplateCache
 
     internal static void Clear() => cache.Clear();
 
+    /// <summary>Whether a reusable template is cached for this filter and argument shape — for tests.</summary>
+    internal static bool IsTemplated(string filter, IReadOnlyList<object?> args, object typeInfo, object? computed)
+        => cache.TryGetValue(new Key(filter, typeInfo, computed, Shape(args)), out var cached) && cached != NotReusable;
+
     /// <summary>Applies the parsed <paramref name="filter"/> to <paramref name="query"/>, parsing only on a cache miss.</summary>
     public static IDocumentQuery<T> Where<T>(
         IDocumentQuery<T> query,
@@ -47,15 +51,23 @@ static class FilterTemplateCache
             return query.Where(FilterExpressionParser.Parse(filter, args, typeInfo, computed));
         }
 
-        var (template, values, parsed) = Build(filter, args, typeInfo, computed);
-        if (cache.Count >= Capacity)
-            cache.Clear();
-        cache.TryAdd(key, template ?? NotReusable);
+        var (template, values, parsed, cacheable) = Build(filter, args, typeInfo, computed);
+        if (cacheable)
+        {
+            if (cache.Count >= Capacity)
+                cache.Clear();
+            cache.TryAdd(key, template ?? NotReusable);
+        }
 
         return template != null ? template.Template.ApplyTo(query, values!) : query.Where(parsed!);
     }
 
-    static (Entry<T>? Template, object?[]? Values, Expression<Func<T, bool>>? Parsed) Build<T>(
+    /// <returns>
+    /// The template (null when the filter can't be reused) and its first values, or the parsed predicate when there is
+    /// no template. <c>Cacheable</c> is false when the decline came from these particular argument values rather than
+    /// the filter's shape, so a later call with other values still gets to build a template.
+    /// </returns>
+    static (Entry<T>? Template, object?[]? Values, Expression<Func<T, bool>>? Parsed, bool Cacheable) Build<T>(
         string filter,
         IReadOnlyList<object?> args,
         JsonTypeInfo<T> typeInfo,
@@ -63,33 +75,45 @@ static class FilterTemplateCache
     {
         // Placeholders are found again in the parsed tree by the identity of the value each one embedded, so every
         // argument has to be its own object: a repeated string or boxed value is copied, and anything that can't be
-        // told apart from another value (a shared reference, the empty string, which literals also produce) is not reused.
+        // told apart from another value (a shared reference, the empty string, which literals also produce) is not
+        // reused — for this call only, since it's these values that can't be told apart.
         var distinct = Distinct(args);
         if (distinct == null)
-            return (null, null, FilterExpressionParser.Parse(filter, args, typeInfo, computed));
+            return (null, null, FilterExpressionParser.Parse(filter, args, typeInfo, computed), false);
 
         var (lambda, uses, reusable) = FilterExpressionParser.ParseRecording(filter, distinct, typeInfo, computed);
         if (!reusable)
-            return (null, null, lambda);
+            return (null, null, lambda, true);
 
-        var slots = new ParameterExpression[uses.Count];
+        // One slot per embedded value. The same placeholder used twice ("age >= {0} and age <= {0}") embeds the same
+        // coerced object twice, and shares one slot; any other repeat can't be attributed to a single argument.
+        var slotUses = new List<FilterExpressionParser.PlaceholderUse>(uses.Count);
         var bySlot = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < uses.Count; i++)
+        foreach (var use in uses)
         {
-            if (!bySlot.TryAdd(uses[i].Value, i))
-                return (null, null, lambda);
+            if (bySlot.TryGetValue(use.Value, out var existing))
+            {
+                if (slotUses[existing].ArgIndex != use.ArgIndex || slotUses[existing].Type != use.Type)
+                    return (null, null, lambda, true);
+            }
+            else
+            {
+                bySlot.Add(use.Value, slotUses.Count);
+                slotUses.Add(use);
+            }
         }
 
+        var slots = new ParameterExpression[slotUses.Count];
         var replacer = new PlaceholderReplacer(bySlot, slots);
         var body = replacer.Visit(lambda.Body);
-        if (replacer.Found != uses.Count)
-            return (null, null, lambda); // a placeholder went into a list or other compound value
+        if (replacer.Found != slotUses.Count)
+            return (null, null, lambda, true); // a placeholder went into a list or other compound value
 
-        var entry = new Entry<T>(new FilterTemplate<T>(lambda.Parameters[0], body, slots), [.. uses]);
-        var values = new object?[uses.Count];
-        for (var i = 0; i < uses.Count; i++)
-            values[i] = uses[i].Value;
-        return (entry, values, null);
+        var entry = new Entry<T>(new FilterTemplate<T>(lambda.Parameters[0], body, slots), [.. slotUses]);
+        var values = new object?[slotUses.Count];
+        for (var i = 0; i < slotUses.Count; i++)
+            values[i] = slotUses[i].Value;
+        return (entry, values, null, true);
     }
 
     static IReadOnlyList<object?>? Distinct(IReadOnlyList<object?> args)
@@ -108,13 +132,19 @@ static class FilterTemplateCache
                 if (value is string s)
                     copy[i] = new string(s.AsSpan());
                 else if (value!.GetType().IsValueType)
-                    copy[i] = RuntimeHelpers.GetObjectValue(value);
+                    copy[i] = CloneBox(value);
                 else
                     return null;
             }
         }
         return copy ?? args;
     }
+
+    // A fresh box of the same value. RuntimeHelpers.GetObjectValue hands a primitive (int, double, …) back as the same
+    // box, which would leave two placeholders indistinguishable — "age >= {0} and age <= {0}" in a string compiled filter.
+    static readonly Func<object, object> CloneBox = (Func<object, object>)Delegate.CreateDelegate(
+        typeof(Func<object, object>),
+        typeof(object).GetMethod("MemberwiseClone", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!);
 
     static Type?[] Shape(IReadOnlyList<object?> args)
     {

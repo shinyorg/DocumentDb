@@ -94,6 +94,13 @@ public sealed record InferredField(
 
     /// <summary>True when the sample proves this path holds encrypted values.</summary>
     public bool IsEncrypted => this.Encryption is not null;
+
+    /// <summary>
+    /// True when the path can be handed to SQL (filter, sort, search). Inferred paths are raw document
+    /// keys, and a key such as <c>a') OR 1=1 --</c> is perfectly legal JSON; it is still described here,
+    /// but never offered to a query. See <see cref="ShinyDocDbMyAdmin.Services.JsonPathGuard"/>.
+    /// </summary>
+    public bool IsQueryable => ShinyDocDbMyAdmin.Services.JsonPathGuard.IsSafe(this.Path);
 }
 
 /// <summary>

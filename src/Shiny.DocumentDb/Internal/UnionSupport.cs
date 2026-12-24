@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Shiny.DocumentDb.Internal.Query;
 
@@ -23,7 +24,8 @@ static class UnionSupport
 {
     const string UnionInterface = "System.Runtime.CompilerServices.IUnion";
     static readonly ConcurrentDictionary<Type, bool> isUnion = new();
-    static readonly ConcurrentDictionary<(Type Union, Type Case, JsonSerializerOptions Options), UnionCaseTest> caseTests = new();
+    // Keyed weakly on the options (like EnumJsonStorage) so the cache can't keep a store's JsonSerializerOptions alive.
+    static readonly ConditionalWeakTable<JsonSerializerOptions, ConcurrentDictionary<(Type Union, Type Case), UnionCaseTest>> caseTests = new();
 
     /// <summary>True when <paramref name="type"/> (or its nullable underlying type) is a C# union type.</summary>
     [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Interfaces of a type referenced from an expression tree are preserved.")]
@@ -86,7 +88,8 @@ static class UnionSupport
     /// </summary>
     /// <exception cref="NotSupportedException">The case cannot be told apart from another case in the stored JSON.</exception>
     public static UnionCaseTest CaseTest(Type unionType, Type caseType, JsonSerializerOptions options)
-        => caseTests.GetOrAdd((Nullable.GetUnderlyingType(unionType) ?? unionType, caseType, options), static key => BuildCaseTest(key.Union, key.Case, key.Options));
+        => caseTests.GetValue(options, static _ => new())
+            .GetOrAdd((Nullable.GetUnderlyingType(unionType) ?? unionType, caseType), static (key, opts) => BuildCaseTest(key.Union, key.Case, opts), options);
 
     static UnionCaseTest BuildCaseTest(Type unionType, Type caseType, JsonSerializerOptions options)
     {
@@ -209,9 +212,14 @@ static class UnionSupport
         if (type.IsPrimitive || type == typeof(decimal))
             return JsonValueKind.Number;
         if (typeof(System.Collections.IEnumerable).IsAssignableFrom(type))
-            return JsonValueKind.Array;
+            return IsSerializedAsDictionary(type, options) ? JsonValueKind.Object : JsonValueKind.Array;
         return JsonValueKind.Object;
     }
+
+    // System.Text.Json writes a dictionary (any IDictionary / IDictionary<,> / IReadOnlyDictionary<,>) as a JSON
+    // object even though it is IEnumerable — ask the options' contract rather than guessing from interfaces.
+    static bool IsSerializedAsDictionary(Type type, JsonSerializerOptions options)
+        => options.TryGetTypeInfo(type, out var info) && info.Kind == System.Text.Json.Serialization.Metadata.JsonTypeInfoKind.Dictionary;
 }
 
 /// <summary>

@@ -145,23 +145,15 @@ public class FirestoreDocumentQuery<T> : DocumentQueryBase<T> where T : class
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
     }
 
-    static object[] DecodeCursor(string cursor, int orderFieldCount)
+    static object?[] DecodeCursor(string cursor, int orderFieldCount)
     {
         var json = Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
         var arr = JsonNode.Parse(json)!.AsArray();
-        var values = new object[arr.Count];
-        for (var i = 0; i < arr.Count; i++)
-        {
-            var node = arr[i];
-            // Last element is always the document id (string).
-            if (i == arr.Count - 1)
-            {
-                values[i] = node!.GetValue<string>();
-                continue;
-            }
-            values[i] = NodeToFirestoreValue(node);
-        }
-        return values;
+        // The last element is always the document id (a string); the rest are the ordering values, where a JSON null is
+        // a real Firestore null — the value a document without that field sorts by.
+        return arr
+            .Select((node, i) => i == arr.Count - 1 ? node!.GetValue<string>() : NodeToFirestoreValue(node))
+            .ToArray();
     }
 
     static JsonNode? FirestoreCursorValue(object? value) => value switch
@@ -175,10 +167,12 @@ public class FirestoreDocumentQuery<T> : DocumentQueryBase<T> where T : class
         _ => JsonValue.Create(value.ToString())
     };
 
-    static object NodeToFirestoreValue(JsonNode? node)
+    static object? NodeToFirestoreValue(JsonNode? node)
     {
+        if (node == null)
+            return null;
         if (node is not JsonValue v)
-            return node?.ToJsonString() ?? "";
+            return node.ToJsonString();
         var element = v.GetValue<JsonElement>();
         return element.ValueKind switch
         {

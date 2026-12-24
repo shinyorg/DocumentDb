@@ -30,6 +30,14 @@ static class Diagnostics
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor UnsupportedContextShape = new(
+        "DDB004",
+        "Unsupported DocumentContext declaration",
+        "'{0}' cannot be extended by the DocumentContext generator: {1}",
+        Category,
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
     public static readonly DiagnosticDescriptor UnsupportedGeneratedType = new(
         "DDB005",
         "Type not supported by Generated serialization",

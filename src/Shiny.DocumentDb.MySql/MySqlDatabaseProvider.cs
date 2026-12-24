@@ -37,6 +37,17 @@ public class MySqlDatabaseProvider : IDatabaseProvider
     public string BuildCreateTypenameIndexSql(string tableName)
         => $"CREATE INDEX idx_{tableName}_typename ON `{tableName}` (TypeName);";
 
+    // A VARCHAR so the column can be an index key (a TEXT key needs a prefix length).
+    public string BuildAddTenantColumnSql(string tableName)
+        => $"ALTER TABLE `{tableName}` ADD COLUMN TenantId VARCHAR(255) NULL;";
+
+    // MySQL has no CREATE INDEX IF NOT EXISTS; a re-run fails on the duplicate name and the caller ignores that. The
+    // MODIFY rides along in the same statement to repair a table whose TenantId an earlier version added as TEXT,
+    // which can't be indexed — so the index is created exactly when it is missing, and the column fixed with it.
+    public string BuildCreateTenantIndexSql(string tableName)
+        => $"ALTER TABLE `{tableName}` MODIFY COLUMN TenantId VARCHAR(255) NULL, " +
+           $"ADD INDEX {IDatabaseProvider.IndexName("IX_", tableName, "_TenantId")} (TenantId, TypeName);";
+
     // ── Spatial (generic envelope sidecar; bbox prune + C# refine, no ST_*) ──
     public bool SupportsSpatial => true;
 
@@ -299,18 +310,23 @@ public class MySqlDatabaseProvider : IDatabaseProvider
             _ => throw new NotSupportedException($"JSON kind '{kind}' cannot be tested.")
         }})";
 
+    // A JSON null reads as SQL NULL. It is told apart by its JSON type rather than by its text, which would also turn
+    // a real string "null" into NULL. A missing member is SQL NULL already (JSON_TYPE(NULL) is NULL → the ELSE branch).
     public string JsonExtract(string column, string jsonPath)
-        => $"NULLIF(JSON_UNQUOTE(JSON_EXTRACT({column}, '$.{jsonPath}')), 'null')";
+        => UnquotedScalar($"JSON_EXTRACT({column}, '$.{jsonPath}')");
 
     public string JsonExtractElement(string jsonPath)
-        => $"NULLIF(JSON_UNQUOTE(JSON_EXTRACT(value, '$.{jsonPath}')), 'null')";
+        => UnquotedScalar($"JSON_EXTRACT(value, '$.{jsonPath}')");
+
+    static string UnquotedScalar(string extract)
+        => $"(CASE WHEN JSON_TYPE({extract}) = 'NULL' THEN NULL ELSE JSON_UNQUOTE({extract}) END)";
 
     public string JsonExtractElementNumeric(string jsonPath)
-        => $"(JSON_UNQUOTE(JSON_EXTRACT(value, '$.{jsonPath}')) + 0)";
+        => $"({UnquotedScalar($"JSON_EXTRACT(value, '$.{jsonPath}')")} + 0)";
     public string CastIntegerAggregate(string expression)
         => $"CAST({expression} AS SIGNED)";
     public string JsonExtractNumeric(string column, string jsonPath)
-        => $"(JSON_UNQUOTE(JSON_EXTRACT({column}, '$.{jsonPath}')) + 0)";
+        => $"({UnquotedScalar($"JSON_EXTRACT({column}, '$.{jsonPath}')")} + 0)";
 
     // Typed extraction so grouped SUM/AVG of a decimal keeps its scale and MIN/MAX of a date/string compares
     // by that type rather than a lossy numeric cast. Falls back to the plain (unquoted text) extract for
@@ -319,7 +335,8 @@ public class MySqlDatabaseProvider : IDatabaseProvider
     {
         var t = Nullable.GetUnderlyingType(clrType) ?? clrType;
         if (t.IsEnum) t = Enum.GetUnderlyingType(t);
-        var raw = $"JSON_UNQUOTE(JSON_EXTRACT({column}, '$.{jsonPath}'))";
+        // A JSON null must stay NULL here too: its text 'null' would otherwise cast to 0, and compare as false.
+        var raw = UnquotedScalar($"JSON_EXTRACT({column}, '$.{jsonPath}')");
         if (t == typeof(int) || t == typeof(long) || t == typeof(short) || t == typeof(byte))
             return $"CAST({raw} AS SIGNED)";
         if (t == typeof(double) || t == typeof(float))
@@ -333,8 +350,10 @@ public class MySqlDatabaseProvider : IDatabaseProvider
         return JsonExtract(column, jsonPath);
     }
 
+    // JSON_LENGTH of a scalar is 1, so a null collection would count one element (and Any() be true); anything that is
+    // not an array counts as empty.
     public string JsonArrayLength(string column, string jsonPath)
-        => $"JSON_LENGTH({column}, '$.{jsonPath}')";
+        => $"(CASE WHEN JSON_TYPE(JSON_EXTRACT({column}, '$.{jsonPath}')) = 'ARRAY' THEN JSON_LENGTH({column}, '$.{jsonPath}') ELSE 0 END)";
 
     // virtual: MariaDB has no JSON_TABLE and overrides this to fail loud (it can't unnest a correlated array).
     public virtual string JsonEachFrom(string column, string jsonPath)
@@ -422,8 +441,11 @@ public class MySqlDatabaseProvider : IDatabaseProvider
         var col = mapping.ColumnName;
         var statements = new List<string>
         {
-            // MySQL VIRTUAL generated columns are recomputed on read but are indexable; the type is declared.
-            $"ALTER TABLE `{tableName}` ADD COLUMN {col} {MySqlComputedType(mapping.ResultType)} AS ({expressionSql}) VIRTUAL;"
+            // MySQL VIRTUAL generated columns are recomputed on read but are indexable; the type is declared. The
+            // expression only runs for its own type: the table is shared, and another type with a same-named property
+            // of a different kind would otherwise fail the typed cast (on every INSERT once the column is indexed).
+            $"ALTER TABLE `{tableName}` ADD COLUMN {col} {MySqlComputedType(mapping.ResultType, mapping.Indexed)} " +
+            $"AS (CASE WHEN TypeName = '{typeName.Replace("'", "''")}' THEN {expressionSql} END) VIRTUAL;"
         };
         if (mapping.Indexed)
             // MySQL has no partial (filtered) index; the column is NULL for other types' rows.
@@ -431,7 +453,9 @@ public class MySqlDatabaseProvider : IDatabaseProvider
         return statements;
     }
 
-    static string MySqlComputedType(Type clrType)
+    // A string is VARCHAR(768) when indexed — the longest utf8mb4 key InnoDB accepts (3072 bytes) — and TEXT
+    // otherwise. CHAR would pad the value and reject anything past its length.
+    static string MySqlComputedType(Type clrType, bool indexed)
     {
         var t = Nullable.GetUnderlyingType(clrType) ?? clrType;
         if (t.IsEnum) t = Enum.GetUnderlyingType(t);
@@ -439,7 +463,7 @@ public class MySqlDatabaseProvider : IDatabaseProvider
         if (t == typeof(double) || t == typeof(float)) return "DOUBLE";
         if (t == typeof(decimal)) return "DECIMAL(38,10)";
         if (t == typeof(bool)) return "TINYINT(1)";
-        return "CHAR(255)";
+        return indexed ? "VARCHAR(768)" : "TEXT";
     }
 
     // ── Full-text search (generated STORED column + FULLTEXT index) ───────

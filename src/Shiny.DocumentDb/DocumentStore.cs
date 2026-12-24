@@ -52,9 +52,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
     readonly ChangeBroadcaster broadcaster = new();
     // Lazy<Task> guarantees table init runs exactly once per table per process, lock-free on the hot path.
     readonly ConcurrentDictionary<string, Lazy<Task>> tableInitTasks = new(StringComparer.OrdinalIgnoreCase);
-    // Transactional init is narrower than parent init (spatial/FTS/tenant setup), so it has
-    // its own cache. Entries are published only after a successful commit.
-    readonly ConcurrentDictionary<string, byte> transactionInitializedTables = new(StringComparer.OrdinalIgnoreCase);
 
     public IDatabaseProvider DatabaseProvider => this.provider;
 
@@ -241,10 +238,20 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             return;
 
         await this.sharedConnection!.OpenAsync(ct).ConfigureAwait(false);
-        await this.provider.InitializeConnectionAsync(this.sharedConnection, ct).ConfigureAwait(false);
-        if (this.provider.SupportsVector && this.options.Mappings.VectorMappings.Count > 0)
-            await this.provider.LoadVectorExtensionAsync(this.sharedConnection, ct).ConfigureAwait(false);
-        this.readLaneEnabled = await this.provider.SupportsConcurrentReadsAsync(this.sharedConnection, ct).ConfigureAwait(false);
+        try
+        {
+            await this.provider.InitializeConnectionAsync(this.sharedConnection, ct).ConfigureAwait(false);
+            if (this.provider.SupportsVector && this.options.Mappings.VectorMappings.Count > 0)
+                await this.provider.LoadVectorExtensionAsync(this.sharedConnection, ct).ConfigureAwait(false);
+            this.readLaneEnabled = await this.provider.SupportsConcurrentReadsAsync(this.sharedConnection, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Leave the connection closed so the next call retries the whole init rather than re-opening an open
+            // connection (which throws) or running on a half-initialized one.
+            await this.sharedConnection.CloseAsync().ConfigureAwait(false);
+            throw;
+        }
         this.sharedConnectionInitialized = true;
     }
 
@@ -657,6 +664,45 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         }
     }
 
+    /// <summary>
+    /// <see cref="ExecuteAsync{TResult}"/> for a single write outside a unit of work. When the document type keeps rows
+    /// beside its body — spatial, vector or blob sidecars, or temporal history — the body and those rows are written
+    /// in one transaction, so a failure part-way can't leave a body without its index rows (or history without its
+    /// body). A plain type keeps the single auto-committed statement.
+    /// </summary>
+    Task<TResult> ExecuteWriteAsync<TResult>(string tableName, Type? documentType, Func<DocumentStoreSession, Task<TResult>> operation, CancellationToken ct)
+    {
+        if (documentType == null || !this.WritesBesideBody(documentType))
+            return this.ExecuteAsync(tableName, operation, ct);
+
+        return this.ExecuteAsync(tableName, async session =>
+        {
+            await using var transaction = await session.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var result = await operation(new DocumentStoreSession(session.Connection, transaction)).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return result;
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, ct);
+    }
+
+    Task ExecuteWriteAsync(string tableName, Type documentType, Func<DocumentStoreSession, Task> operation, CancellationToken ct)
+        => this.ExecuteWriteAsync<object?>(tableName, documentType, async session =>
+        {
+            await operation(session).ConfigureAwait(false);
+            return null;
+        }, ct);
+
+    bool WritesBesideBody(Type documentType)
+        => this.HasSidecars(documentType)
+            || (this.provider.SupportsTemporal && this.options.ResolveTemporalMapping(documentType) != null);
+
     Task ExecuteAsync(string tableName, Func<DocumentStoreSession, Task> operation, CancellationToken ct)
         => this.ExecuteAsync<object?>(tableName, async session =>
         {
@@ -937,49 +983,47 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         return now;
     }
 
+    // The native single-statement upsert conflicts on the (Id, TypeName) primary key alone and updates whatever row it
+    // hits: it can neither compare a version (a trailing "AND version = …" lands inside its SET list) nor tell whose
+    // tenant owns the row. Versioned and tenant-scoped upserts therefore take the read-merge-write path, which checks
+    // both and reports a stale version as a ConcurrencyException.
+    internal bool UseNativeUpsert(string typeName, int? expectedVersion)
+        => this.provider.SupportsJsonMergePatch
+            && expectedVersion == null
+            && this.tenantIdAccessor == null
+            && !this.MustAvoidNativeUpsert(typeName);
+
     async Task<DateTimeOffset> UpsertMergeCoreAsync(DocumentStoreSession session, string tableName, string id, string typeName, string json, int? expectedVersion, string? versionJsonPath, CancellationToken ct)
     {
         json = StripNullProperties(json);
         var now = MetadataSupport.UtcNowMicroseconds();
 
-        if (this.provider.SupportsJsonMergePatch && !this.MustAvoidNativeUpsert(typeName))
+        if (this.UseNativeUpsert(typeName, expectedVersion))
         {
             await using var cmd = session.CreateCommand();
-            var upsertSql = this.provider.BuildUpsertMergeSql(tableName);
-            if (this.tenantIdAccessor != null)
-            {
-                upsertSql = upsertSql
-                    .Replace("(Id, TypeName, Data, CreatedAt, UpdatedAt)", "(Id, TypeName, TenantId, Data, CreatedAt, UpdatedAt)")
-                    // Match only the leading "(@id, @typeName," so the substitution survives providers
-                // that wrap @data in a cast (Postgres → CAST(@data AS JSONB), DuckDB → CAST(@data AS JSON)).
-                .Replace("(@id, @typeName,", "(@id, @typeName, @tenantId,");
-                AddParameter(cmd, "@tenantId", this.tenantIdAccessor());
-            }
-            if (expectedVersion != null && versionJsonPath != null)
-            {
-                // Append version check to the update path of the upsert.
-                // For most SQL dialects, the ON CONFLICT/ON DUPLICATE KEY UPDATE ... supports a trailing WHERE.
-                upsertSql = upsertSql.TrimEnd().TrimEnd(';')
-                    // Use JsonExtractTyped so providers like PostgreSQL emit an explicit cast on the
-                // extracted text (Data #>> '{Version}'::BIGINT); a bare extract returns text and
-                // PG rejects "text = integer" with a 42883 operator-not-exist error.
-                + $" AND {this.provider.JsonExtractTyped("Data", versionJsonPath, typeof(int))} = @expectedVersion;";
-                AddParameter(cmd, "@expectedVersion", expectedVersion.Value);
-            }
-            cmd.CommandText = upsertSql;
+            cmd.CommandText = this.provider.BuildUpsertMergeSql(tableName);
             AddParameter(cmd, "@id", id);
             AddParameter(cmd, "@typeName", typeName);
             AddParameter(cmd, "@data", json);
             AddParameter(cmd, "@now", now);
 
             this.Log(cmd.CommandText);
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (this.provider.IsDuplicateKeyException(ex))
+            {
+                // Oracle's MERGE can lose the race for a row that doesn't exist yet: two sessions both take the insert
+                // branch and one hits the primary key. The row exists now, so the retry takes the update branch.
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
             return now;
         }
 
-        // Fallback path: providers (PostgreSQL, SQL Server) that lack a native RFC 7396
-        // deep-merge function. Read-merge-write inside a transaction so the row lock taken by
-        // BuildSelectDataForUpdateSql blocks concurrent writers until UPDATE/INSERT commits.
+        // Read-merge-write: providers (PostgreSQL, SQL Server) that lack a native RFC 7396 deep-merge function,
+        // and every versioned or tenant-scoped upsert (see UseNativeUpsert). Runs inside a transaction so the row
+        // lock taken by BuildSelectDataForUpdateSql blocks concurrent writers until UPDATE/INSERT commits.
         //
         // When the session already carries a transaction — a batch of merge writes, which the caller wraps so
         // the whole batch is atomic — join it. Opening a second one on the same connection is an error on
@@ -1004,7 +1048,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         }
         catch
         {
-            await ownTx.RollbackAsync(ct).ConfigureAwait(false);
+            await ownTx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
         return now;
@@ -1029,16 +1073,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             return now;
         }
 
-        // Join an ambient batch transaction rather than nesting — see UpsertMergeCoreAsync.
-        if (session.Transaction != null)
-        {
-            await UpsertMergeFallbackAsync(
-                session.Connection, session.Transaction, this.provider, this.tenantIdAccessor,
-                tableName, id, typeName, json, now, expectedVersion, versionJsonPath,
-                this.Log, ct, merge: merge, insertIfMissing: insertIfMissing).ConfigureAwait(false);
-            return now;
-        }
-
         await using var ownTx = await session.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
         try
         {
@@ -1050,7 +1084,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         }
         catch
         {
-            await ownTx.RollbackAsync(ct).ConfigureAwait(false);
+            await ownTx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
         return now;
@@ -1078,26 +1112,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         bool merge = true,
         bool insertIfMissing = true)
     {
-        string? existingJson;
-        await using (var selectCmd = connection.CreateCommand())
-        {
-            selectCmd.Transaction = transaction;
-            var selectSql = provider.BuildSelectDataForUpdateSql(tableName);
-            if (tenantIdAccessor != null)
-            {
-                selectSql = selectSql.Replace(
-                    "WHERE Id = @id AND TypeName = @typeName",
-                    "WHERE Id = @id AND TypeName = @typeName AND TenantId = @tenantId");
-                AddParameter(selectCmd, "@tenantId", tenantIdAccessor());
-            }
-            selectCmd.CommandText = selectSql;
-            AddParameter(selectCmd, "@id", id);
-            AddParameter(selectCmd, "@typeName", typeName);
-            log?.Invoke(selectCmd.CommandText);
-            var result = await selectCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            existingJson = result == null || result == DBNull.Value ? null : result.ToString();
-        }
-
+        var existingJson = await SelectDataForUpdateAsync(connection, transaction, provider, tenantIdAccessor, tableName, id, typeName, log, ct).ConfigureAwait(false);
         if (existingJson == null)
         {
             if (!insertIfMissing)
@@ -1108,26 +1123,15 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
                     $"No document of type '{typeName}' with Id '{id}' was found to update.");
             }
 
-            await using var insertCmd = connection.CreateCommand();
-            insertCmd.Transaction = transaction;
-            var insertSql = provider.BuildInsertSql(tableName);
-            if (tenantIdAccessor != null)
-            {
-                insertSql = insertSql
-                    .Replace("(Id, TypeName, Data, CreatedAt, UpdatedAt)", "(Id, TypeName, TenantId, Data, CreatedAt, UpdatedAt)")
-                    // Match only the leading "(@id, @typeName," so the substitution survives providers
-                // that wrap @data in a cast (Postgres → CAST(@data AS JSONB), DuckDB → CAST(@data AS JSON)).
-                .Replace("(@id, @typeName,", "(@id, @typeName, @tenantId,");
-                AddParameter(insertCmd, "@tenantId", tenantIdAccessor());
-            }
-            insertCmd.CommandText = insertSql;
-            AddParameter(insertCmd, "@id", id);
-            AddParameter(insertCmd, "@typeName", typeName);
-            AddParameter(insertCmd, "@data", json);
-            AddParameter(insertCmd, "@now", now);
-            log?.Invoke(insertCmd.CommandText);
-            await insertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return;
+            // SELECT … FOR UPDATE locks nothing when the row doesn't exist yet, so two first upserts of the same id
+            // can both get here. The loser's INSERT hits the primary key; it then re-reads (now blocking on, and
+            // seeing, the winner's row) and merges into it instead of surfacing a raw duplicate-key error.
+            if (await TryInsertRowAsync(connection, transaction, provider, tenantIdAccessor, tableName, id, typeName, json, now, log, ct).ConfigureAwait(false))
+                return;
+
+            existingJson = await SelectDataForUpdateAsync(connection, transaction, provider, tenantIdAccessor, tableName, id, typeName, log, ct).ConfigureAwait(false)
+                // The id is taken but not visible: it belongs to another tenant.
+                ?? throw new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.");
         }
 
         if (expectedVersion != null && versionJsonPath != null)
@@ -1156,6 +1160,129 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         AddParameter(updateCmd, "@now", now);
         log?.Invoke(updateCmd.CommandText);
         await updateCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    static async Task<string?> SelectDataForUpdateAsync(
+        DbConnection connection,
+        DbTransaction? transaction,
+        IDatabaseProvider provider,
+        Func<string>? tenantIdAccessor,
+        string tableName,
+        string id,
+        string typeName,
+        Action<string>? log,
+        CancellationToken ct)
+    {
+        await using var selectCmd = connection.CreateCommand();
+        selectCmd.Transaction = transaction;
+        var selectSql = provider.BuildSelectDataForUpdateSql(tableName);
+        if (tenantIdAccessor != null)
+        {
+            selectSql = selectSql.Replace(
+                "WHERE Id = @id AND TypeName = @typeName",
+                "WHERE Id = @id AND TypeName = @typeName AND TenantId = @tenantId");
+            AddParameter(selectCmd, "@tenantId", tenantIdAccessor());
+        }
+        selectCmd.CommandText = selectSql;
+        AddParameter(selectCmd, "@id", id);
+        AddParameter(selectCmd, "@typeName", typeName);
+        log?.Invoke(selectCmd.CommandText);
+        var result = await selectCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return result == null || result == DBNull.Value ? null : result.ToString();
+    }
+
+    /// <summary>
+    /// Inserts the row and returns true, or returns false when the (Id, TypeName) primary key is already taken. The
+    /// insert runs under a savepoint where the transaction supports one, so the failed statement can't poison the
+    /// transaction (PostgreSQL aborts it on any error). A unique index violation is a real conflict and propagates.
+    /// </summary>
+    static async Task<bool> TryInsertRowAsync(
+        DbConnection connection,
+        DbTransaction? transaction,
+        IDatabaseProvider provider,
+        Func<string>? tenantIdAccessor,
+        string tableName,
+        string id,
+        string typeName,
+        string json,
+        DateTimeOffset now,
+        Action<string>? log,
+        CancellationToken ct)
+    {
+        var savepoint = transaction is { SupportsSavepoints: true }
+            ? "docdb_ins_" + Guid.NewGuid().ToString("N")[..16]
+            : null;
+        if (savepoint != null)
+            await transaction!.SaveAsync(savepoint, ct).ConfigureAwait(false);
+
+        await using var insertCmd = connection.CreateCommand();
+        insertCmd.Transaction = transaction;
+        var insertSql = provider.BuildInsertSql(tableName);
+        if (tenantIdAccessor != null)
+        {
+            insertSql = insertSql
+                .Replace("(Id, TypeName, Data, CreatedAt, UpdatedAt)", "(Id, TypeName, TenantId, Data, CreatedAt, UpdatedAt)")
+                // Match only the leading "(@id, @typeName," so the substitution survives providers
+                // that wrap @data in a cast (Postgres → CAST(@data AS JSONB), DuckDB → CAST(@data AS JSON)).
+                .Replace("(@id, @typeName,", "(@id, @typeName, @tenantId,");
+            AddParameter(insertCmd, "@tenantId", tenantIdAccessor());
+        }
+        insertCmd.CommandText = insertSql;
+        AddParameter(insertCmd, "@id", id);
+        AddParameter(insertCmd, "@typeName", typeName);
+        AddParameter(insertCmd, "@data", json);
+        AddParameter(insertCmd, "@now", now);
+        log?.Invoke(insertCmd.CommandText);
+        try
+        {
+            await insertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (provider.IsDuplicateKeyException(ex))
+        {
+            bool taken;
+            try
+            {
+                taken = await IdIsTakenAsync(connection, transaction, provider, tableName, id, typeName, savepoint, log).ConfigureAwait(false);
+            }
+            catch (Exception probeError) when (probeError is not OperationCanceledException)
+            {
+                // No savepoint, and the engine aborted the transaction on the error (DuckDB), so the probe can't run
+                // and the merge can't be retried in this transaction. Report the collision itself.
+                throw new InvalidOperationException($"A document of type '{typeName}' with Id '{id}' already exists.", ex);
+            }
+            if (taken)
+                return false;
+            throw;
+        }
+
+        if (savepoint != null)
+            await transaction!.ReleaseAsync(savepoint, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    // After a duplicate-key error: undo the failed insert (to the savepoint, when there is one) and report whether the
+    // primary key is what collided. False means a unique index rejected the row, which the caller must surface.
+    static async Task<bool> IdIsTakenAsync(
+        DbConnection connection,
+        DbTransaction? transaction,
+        IDatabaseProvider provider,
+        string tableName,
+        string id,
+        string typeName,
+        string? savepoint,
+        Action<string>? log)
+    {
+        if (savepoint != null)
+            await transaction!.RollbackAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
+
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = $"SELECT COUNT(*) FROM {provider.QuoteTable(tableName)} WHERE Id = @id AND TypeName = @typeName";
+        AddParameter(cmd, "@id", id);
+        AddParameter(cmd, "@typeName", typeName);
+        log?.Invoke(cmd.CommandText);
+        var count = await cmd.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+        return count is not null and not DBNull && Convert.ToInt64(count, CultureInfo.InvariantCulture) > 0;
     }
 
     static int? ReadIntAtJsonPath(string json, string jsonPath)
@@ -1851,7 +1978,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         var versionMapping = this.ResolveVersionMapping<T>();
         var insertedId = "";
         var capturedDoc = document;
-        await this.ExecuteAsync(tableName, async session =>
+        await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             var typeName2 = this.ResolveTypeName<T>();
             var isDefaultId = accessor.IsDefaultId(capturedDoc);
@@ -1880,19 +2007,35 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             // Stamp blob keys/lengths/hashes before serializing — the metadata persisted in the document body
             // has to describe the rows BlobSyncAsync is about to write.
             var preparedBlobs = this.PrepareBlobs(typeof(T), capturedDoc);
+            // Retrying needs the failed INSERT undone without losing the transaction around it (sidecar and history
+            // writes share one): a savepoint does that, and without one — or on an engine that aborts the whole
+            // transaction on error — there is nothing to retry into, so the collision surfaces.
+            var canRetry = autoGenNumeric && (session.Transaction == null || session.Transaction.SupportsSavepoints);
             var attempt = 0;
-            while (true)
+            var inserted = false;
+            while (!inserted)
             {
                 versionMapping?.SetVersion(capturedDoc, 1);
                 var jsonAttempt = SerializeDocument(capturedDoc, typeInfo, this.jsonOptions);
+                var savepoint = canRetry && session.Transaction != null
+                    ? "docdb_id_" + Guid.NewGuid().ToString("N")[..16]
+                    : null;
+                if (savepoint != null)
+                    await session.Transaction!.SaveAsync(savepoint, cancellationToken).ConfigureAwait(false);
                 try
                 {
                     var written = await this.InsertCoreAsync(session, tableName, id, typeName2, jsonAttempt, cancellationToken).ConfigureAwait(false);
+                    if (savepoint != null)
+                        await session.Transaction!.ReleaseAsync(savepoint, cancellationToken).ConfigureAwait(false);
                     this.StampWritten(capturedDoc, typeInfo, written, inserted: true);
-                    break;
+                    inserted = true;
                 }
-                catch (InvalidOperationException) when (autoGenNumeric && ++attempt < 10_000)
+                // Only the primary key colliding means the generated id was taken; a unique index violation
+                // (UniqueConstraintException) is the caller's conflict and must surface on the first attempt.
+                catch (InvalidOperationException ex) when (ex is not UniqueConstraintException && ex.InnerException != null && canRetry && ++attempt < 10_000)
                 {
+                    if (savepoint != null)
+                        await session.Transaction!.RollbackAsync(savepoint, CancellationToken.None).ConfigureAwait(false);
                     // MAX(Id)+1 races on pooled providers. Linear-probe the next id: under contention each
                     // concurrent insert walks up to a distinct free slot, which converges far more reliably
                     // than re-running MAX (which would just re-collide with the same peers).
@@ -2003,7 +2146,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             }
             catch
             {
-                await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                 throw;
             }
         }, cancellationToken).ConfigureAwait(false);
@@ -2044,7 +2187,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         var versionMapping = this.ResolveVersionMapping<T>();
         var updatedId = "";
         var capturedDoc = document;
-        await this.ExecuteAsync(tableName, async session =>
+        await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             if (accessor.IsDefaultId(capturedDoc))
                 throw new InvalidOperationException(
@@ -2109,7 +2252,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         var versionMapping = this.ResolveVersionMapping<T>();
         var upsertedId = "";
         var capturedPatch = patch;
-        await this.ExecuteAsync(tableName, async session =>
+        await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             if (accessor.IsDefaultId(capturedPatch))
                 throw new InvalidOperationException(
@@ -2175,7 +2318,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         var versionMapping = this.ResolveVersionMapping<T>();
         var updatedId = "";
         var capturedDoc = document;
-        await this.ExecuteAsync(tableName, async session =>
+        await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             if (accessor.IsDefaultId(capturedDoc))
                 throw new InvalidOperationException(
@@ -2246,7 +2389,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         var versionMapping = this.ResolveVersionMapping<T>();
         var upsertedId = "";
         var capturedPatch = patch;
-        await this.ExecuteAsync(tableName, async session =>
+        await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             if (accessor.IsDefaultId(capturedPatch))
                 throw new InvalidOperationException(
@@ -2311,7 +2454,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
                 }
                 catch
                 {
-                    await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                     throw;
                 }
             }, cancellationToken).ConfigureAwait(false);
@@ -2375,7 +2518,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
                 }
                 catch
                 {
-                    await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                     throw;
                 }
             }, cancellationToken).ConfigureAwait(false);
@@ -2400,12 +2543,19 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
     public async Task<bool> SetProperty<T>(object id, Expression<Func<T, object>> property, object? value, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
     {
+        if (this.PropertyWriteNeedsDocument(typeof(T)))
+        {
+            var changed = false;
+            await ((IUnitOfWorkEngine)this).RunUnitAsync(async (s, ct) => changed = await s.SetProperty(id, property, value, jsonTypeInfo, ct).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            return changed;
+        }
+
         var typeInfo = FindTypeInfo(jsonTypeInfo);
         var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
         var jsonPath = ResolvePropertyPath(property, this.jsonOptions, typeInfo);
         var tableName = this.ResolveTableName<T>();
         var typeName = this.ResolveTypeName<T>();
-        var updated = await this.ExecuteAsync(tableName, async session =>
+        var updated = await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             var ok = await this.SetPropertyCoreAsync(session, tableName, resolvedId, typeName, jsonPath, value, cmd => this.AppendGlobalFilters(cmd, typeInfo), cancellationToken).ConfigureAwait(false);
             if (ok)
@@ -2419,12 +2569,19 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
     public async Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
     {
+        if (this.PropertyWriteNeedsDocument(typeof(T)))
+        {
+            var changed = false;
+            await ((IUnitOfWorkEngine)this).RunUnitAsync(async (s, ct) => changed = await s.RemoveProperty(id, property, jsonTypeInfo, ct).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            return changed;
+        }
+
         var typeInfo = FindTypeInfo(jsonTypeInfo);
         var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
         var jsonPath = ResolvePropertyPath(property, this.jsonOptions, typeInfo);
         var tableName = this.ResolveTableName<T>();
         var typeName = this.ResolveTypeName<T>();
-        var updated = await this.ExecuteAsync(tableName, async session =>
+        var updated = await this.ExecuteWriteAsync(tableName, typeof(T), async session =>
         {
             var ok = await this.RemovePropertyCoreAsync(session, tableName, resolvedId, typeName, jsonPath, cmd => this.AppendGlobalFilters(cmd, typeInfo), cancellationToken).ConfigureAwait(false);
             if (ok)
@@ -2434,6 +2591,57 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         if (updated)
             this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
         return updated;
+    }
+
+    /// <summary>
+    /// True when a property-level write has to go through the whole document rather than a single in-place JSON
+    /// statement: a spatial or vector sidecar derived from the body, or per-document interceptors that expect an
+    /// ordinary Update. Such writes read the document under a row lock, change the property and save it with Update —
+    /// inside a unit of work so the read and the write are atomic (Update also bumps a mapped version there).
+    /// A version mapping alone does not: the in-place write neither checks nor bumps the version, as on every other
+    /// provider — Orleans' membership heartbeat relies on SetProperty leaving the row's etag alone.
+    /// </summary>
+    internal bool PropertyWriteNeedsDocument(Type documentType)
+        => (this.provider.SupportsSpatial && this.options.ResolveSpatialMapping(documentType) != null)
+            || (this.provider.SupportsVector && this.options.ResolveVectorMapping(documentType) != null)
+            || this.RequiresImplicitUnit();
+
+    /// <summary>Applies a SetProperty (<paramref name="remove"/> false) or RemoveProperty to a serialized document.</summary>
+    static string ApplyPropertyWrite(string json, string jsonPath, bool remove, object? value, JsonSerializerOptions options)
+    {
+        if (JsonNode.Parse(json) is not JsonObject root)
+            return json;
+
+        var segments = jsonPath.Split('.');
+        var cursor = root;
+        for (var i = 0; i < segments.Length - 1 && cursor != null; i++)
+        {
+            var next = cursor[segments[i]] as JsonObject;
+            if (next == null && !remove)
+            {
+                next = new JsonObject();
+                cursor[segments[i]] = next;
+            }
+            cursor = next;
+        }
+
+        if (cursor != null)
+        {
+            if (remove)
+                cursor.Remove(segments[^1]);
+            else
+                cursor[segments[^1]] = ToPropertyNode(NormalizeUpdateValue(value, options), options);
+        }
+        return root.ToJsonString();
+    }
+
+    // The value as the document's serializer writes it — complex values (a GeoPoint, a nested object) included —
+    // falling back to the scalar literal form when the options carry no metadata for the type.
+    static JsonNode? ToPropertyNode(object? value, JsonSerializerOptions options)
+    {
+        if (value != null && options.TryGetTypeInfo(value.GetType(), out var info))
+            return JsonSerializer.SerializeToNode(value, info);
+        return JsonNode.Parse(ToJsonLiteral(value));
     }
 
     public Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -2508,6 +2716,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             AddParameter(cmd, "@typeName", this.ResolveTypeName<T>());
             this.AddTenantParam(cmd);
             BindParameters(cmd, parameters);
+            this.AppendGlobalFilters(cmd, typeInfo);
 
             this.Log(cmd.CommandText);
             return await ReadRowListAsync<T>(cmd, reader => this.MaterializeRow(reader, typeInfo, metadata)!, cancellationToken).ConfigureAwait(false);
@@ -2602,6 +2811,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
                 AddParameter(cmd, "@typeName", typeName);
                 this.AddTenantParam(cmd);
                 BindParameters(cmd, parameters);
+                this.AppendGlobalFilters(cmd, typeInfo);
             },
             reader => this.MaterializeRow(reader, typeInfo, metadata)!,
             cancellationToken);
@@ -2776,23 +2986,25 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         {
             // Buffer change notifications and only emit them once the transaction commits.
             var pendingChanges = new List<Action>();
+            TransactionalDocumentStore? committed = null;
             await this.ExecuteAsync(this.options.TableName, async session =>
             {
-                await this.EnsureUniqueIndexTablesAsync(session, cancellationToken).ConfigureAwait(false);
+                await this.EnsureDocumentTablesAsync(session, cancellationToken).ConfigureAwait(false);
 
                 // Pin the session's connection/transaction for the duration of the work so every
                 // op runs on the same physical connection.
                 await using var transaction = await session.Connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    var txStore = new TransactionalDocumentStore(session.Connection, transaction, this.options, this.provider, this.jsonOptions, this.logging, this.idCache, this.tableInitTasks, this.broadcaster, pendingChanges, this);
+                    var txStore = new TransactionalDocumentStore(session.Connection, transaction, this.options, this.provider, this.jsonOptions, this.logging, this.idCache, this.broadcaster, pendingChanges, this);
                     await work(txStore, cancellationToken).ConfigureAwait(false);
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    committed = txStore;
                 }
                 catch
                 {
                     pendingChanges.Clear();
-                    await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                     throw;
                 }
             }, cancellationToken).ConfigureAwait(false);
@@ -2800,6 +3012,10 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             // Emit outside the store lock so observer callbacks can re-enter the store safely.
             foreach (var emit in pendingChanges)
                 emit();
+
+            // OnCommitted callbacks likewise run outside the lock, after the commit and the change notifications.
+            if (committed != null)
+                await committed.RunCommitCallbacksAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -3266,15 +3482,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         return this.ExecuteAsync(tableName, async session =>
         {
-            string? additionalWhere = null;
-            Dictionary<string, object?>? filterParams = null;
-
-            if (filter != null)
-            {
-                var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
-                additionalWhere = translated.WhereClause;
-                filterParams = translated.Parameters;
-            }
+            var (additionalWhere, filterParams) = this.TranslateSearchFilter(filter, typeInfo);
 
             var sql = this.provider.BuildSpatialBoundingBoxQuerySql(tableName, additionalWhere)!;
             await using var cmd = session.CreateCommand();
@@ -3327,15 +3535,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         return this.ExecuteAsync(tableName, async session =>
         {
-            string? additionalWhere = null;
-            Dictionary<string, object?>? filterParams = null;
-
-            if (filter != null)
-            {
-                var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
-                additionalWhere = translated.WhereClause;
-                filterParams = translated.Parameters;
-            }
+            var (additionalWhere, filterParams) = this.TranslateSearchFilter(filter, typeInfo);
 
             var sql = this.provider.BuildSpatialBoundingBoxQuerySql(tableName, additionalWhere)!;
             await using var cmd = session.CreateCommand();
@@ -3377,15 +3577,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             var radiusMeters = 10_000.0;
             List<SpatialResult<T>> results;
 
-            string? additionalWhere = null;
-            Dictionary<string, object?>? filterParams = null;
-
-            if (filter != null)
-            {
-                var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
-                additionalWhere = translated.WhereClause;
-                filterParams = translated.Parameters;
-            }
+            var (additionalWhere, filterParams) = this.TranslateSearchFilter(filter, typeInfo);
 
             var mapping = this.options.ResolveSpatialMapping(typeof(T))!;
             var sql = this.provider.BuildSpatialBoundingBoxQuerySql(tableName, additionalWhere)!;
@@ -3438,6 +3630,32 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         }, cancellationToken);
     }
 
+    /// <summary>
+    /// The extra WHERE text a store-level search primitive (spatial, geometry, vector, full-text) splices into the
+    /// provider's search SQL: the caller's filter plus the tenant predicate, so a search never returns another
+    /// tenant's documents. Global query filters are not added here: the fluent query folds them into the filter it
+    /// hands these primitives (store.Query&lt;T&gt;().NearestVectors / FullTextMatch, honoring IgnoreQueryFilters), the
+    /// same contract the document-database providers follow.
+    /// </summary>
+    internal (string? Where, Dictionary<string, object?>? Parameters) TranslateSearchFilter<T>(Expression<Func<T, bool>>? filter, JsonTypeInfo<T>? typeInfo) where T : class
+    {
+        string? where = null;
+        Dictionary<string, object?>? parameters = null;
+        if (filter != null)
+        {
+            var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
+            where = translated.WhereClause;
+            parameters = translated.Parameters;
+        }
+
+        if (this.tenantIdAccessor != null)
+        {
+            where = where == null ? "TenantId = @tenantId" : $"({where}) AND TenantId = @tenantId";
+            (parameters ??= new Dictionary<string, object?>())["@tenantId"] = this.tenantIdAccessor();
+        }
+        return (where, parameters);
+    }
+
     // ── Vector queries ────────────────────────────────────────────────────
 
     public Task<IReadOnlyList<VectorResult<T>>> NearestVectors<T>(
@@ -3468,14 +3686,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         return this.ExecuteAsync(tableName, async session =>
         {
-            string? additionalWhere = null;
-            Dictionary<string, object?>? filterParams = null;
-            if (filter != null)
-            {
-                var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
-                additionalWhere = translated.WhereClause;
-                filterParams = translated.Parameters;
-            }
+            var (additionalWhere, filterParams) = this.TranslateSearchFilter(filter, typeInfo);
 
             var (sql, vecParams) = this.provider.BuildVectorSearchSql(tableName, typeName, mapping, query, k, additionalWhere);
             await using var cmd = session.CreateCommand();
@@ -3554,14 +3765,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
                 }
             }
 
-            string? additionalWhere = null;
-            Dictionary<string, object?>? filterParams = null;
-            if (filter != null)
-            {
-                var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
-                additionalWhere = translated.WhereClause;
-                filterParams = translated.Parameters;
-            }
+            var (additionalWhere, filterParams) = this.TranslateSearchFilter(filter, typeInfo);
 
             var (sql, ftsParams) = this.provider.BuildFullTextSearchSql(tableName, typeName, mapping, searchText, maxResults, additionalWhere);
             await using var cmd = session.CreateCommand();
@@ -3895,7 +4099,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
     // ── TransactionalDocumentStore ──────────────────────────────────────
 
-    sealed class TransactionalDocumentStore : IDocumentStore, IQueryExecutor, ILockingReadStore
+    sealed class TransactionalDocumentStore : IDocumentStore, IQueryExecutor, ILockingReadStore, ICommitCallbackSink
     {
         readonly DbConnection connection;
         readonly DbTransaction transaction;
@@ -3904,12 +4108,38 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         readonly JsonSerializerOptions jsonOptions;
         readonly Action<string>? logging;
         readonly IdAccessorCache idCache;
-        readonly ConcurrentDictionary<string, Lazy<Task>> tableInitTasks;
         readonly ChangeBroadcaster broadcaster;
         readonly List<Action> pendingChanges;
+        readonly List<Func<CancellationToken, Task>> commitCallbacks = new();
+
+        public void AddCommitCallback(Func<CancellationToken, Task> callback)
+        {
+            lock (this.commitCallbacks)
+                this.commitCallbacks.Add(callback);
+        }
+
+        public async Task RunCommitCallbacksAsync(CancellationToken cancellationToken)
+        {
+            // A callback may register another (it can write through a fresh unit, but not this one): drain until empty.
+            var batch = this.TakeCommitCallbacks();
+            while (batch.Count > 0)
+            {
+                foreach (var callback in batch)
+                    await callback(cancellationToken).ConfigureAwait(false);
+                batch = this.TakeCommitCallbacks();
+            }
+        }
+
+        List<Func<CancellationToken, Task>> TakeCommitCallbacks()
+        {
+            lock (this.commitCallbacks)
+            {
+                var taken = this.commitCallbacks.ToList();
+                this.commitCallbacks.Clear();
+                return taken;
+            }
+        }
         readonly DocumentStore parent;
-        // Tables this unit has already initialized, so repeat accesses inside it skip the DDL.
-        readonly HashSet<string> initializedTables = new(StringComparer.OrdinalIgnoreCase);
 
         public JsonSerializerOptions JsonSerializerOptions => this.jsonOptions;
 
@@ -3921,7 +4151,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             JsonSerializerOptions jsonOptions,
             Action<string>? logging,
             IdAccessorCache idCache,
-            ConcurrentDictionary<string, Lazy<Task>> tableInitTasks,
             ChangeBroadcaster broadcaster,
             List<Action> pendingChanges,
             DocumentStore parent)
@@ -3933,7 +4162,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             this.jsonOptions = jsonOptions;
             this.logging = logging;
             this.idCache = idCache;
-            this.tableInitTasks = tableInitTasks;
             this.broadcaster = broadcaster;
             this.pendingChanges = pendingChanges;
             this.parent = parent;
@@ -4014,86 +4242,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             return cmd;
         }
 
-        async Task EnsureTableAsync(string tableName, CancellationToken ct)
-        {
-            if (this.options.SkipTableInitialization)
-                return;
-
-            // DDL inside an uncommitted transaction must not populate the parent's cache:
-            // rollback can remove these tables, and a later operation must initialize them again.
-            if (this.initializedTables.Contains(tableName) || this.parent.transactionInitializedTables.ContainsKey(tableName))
-                return;
-            if (this.tableInitTasks.TryGetValue(tableName, out var initialized))
-                await initialized.Value.ConfigureAwait(false);
-            else
-            {
-                await InitAsync().ConfigureAwait(false);
-                this.pendingChanges.Add(() => this.parent.transactionInitializedTables.TryAdd(tableName, 0));
-            }
-            this.initializedTables.Add(tableName);
-
-            async Task InitAsync()
-            {
-                await using var cmd = this.CreateCommand();
-                cmd.CommandText = this.provider.BuildCreateTableSql(tableName);
-                this.Log(cmd.CommandText);
-                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-                await using var indexCmd = this.CreateCommand();
-                indexCmd.CommandText = this.provider.BuildCreateTypenameIndexSql(tableName);
-                this.Log(indexCmd.CommandText);
-                try
-                {
-                    await indexCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // Index may already exist — safe to ignore
-                }
-
-                var historySql = this.provider.SupportsTemporal && TableHasTemporalMapping(this.options, tableName)
-                    ? this.provider.BuildCreateHistoryTableSql(tableName)
-                    : null;
-                if (historySql != null)
-                {
-                    await using var historyCmd = this.CreateCommand();
-                    historyCmd.CommandText = historySql;
-                    this.Log(historyCmd.CommandText);
-                    await historyCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-
-                    foreach (var indexSql in this.provider.BuildCreateHistoryIndexesSql(tableName))
-                    {
-                        await using var idxCmd = this.CreateCommand();
-                        idxCmd.CommandText = indexSql;
-                        this.Log(idxCmd.CommandText);
-                        try
-                        {
-                            await idxCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                        }
-                        catch (Exception)
-                        {
-                            // Index may already exist — safe to ignore
-                        }
-                    }
-                }
-
-                // Custom document tables can first be accessed inside this transaction.
-                await this.parent.CreateVectorTablesAsync(this.SidecarSession(), tableName, ct).ConfigureAwait(false);
-
-                // Transactional initialization must provision blob storage as well as document storage.
-                var blobSql = this.provider.MaxBlobSize > 0 && TableHasBlobMapping(this.options, tableName)
-                    ? this.provider.BuildCreateBlobTableSql(tableName)
-                    : null;
-                if (blobSql != null)
-                {
-                    await using var blobCmd = this.CreateCommand();
-                    blobCmd.CommandText = blobSql;
-                    this.Log(blobCmd.CommandText);
-                    await blobCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                }
-            }
-        }
-
         // ── IQueryExecutor ──────────────────────────────────────────────
 
         Task<TResult> IQueryExecutor.ExecuteAsync<TResult>(string tableName, Func<DocumentStoreSession, Task<TResult>> operation, CancellationToken ct)
@@ -4102,7 +4250,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
             async Task<TResult> RunAsync()
             {
-                await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
                 var session = new DocumentStoreSession(this.connection, this.transaction);
                 try
                 {
@@ -4213,7 +4360,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             Func<DbDataReader, T> read,
             [EnumeratorCancellation] CancellationToken ct)
         {
-            await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             configure(cmd);
             this.Log(cmd.CommandText);
@@ -4233,7 +4379,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         async Task<DateTimeOffset> InsertCoreAsync(string tableName, string id, string typeName, string json, CancellationToken ct)
         {
-            await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
             var now = MetadataSupport.UtcNowMicroseconds();
             await using var cmd = this.CreateCommand();
             if (this.options.TenantIdAccessor != null)
@@ -4268,7 +4413,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         async Task<DateTimeOffset> UpdateCoreAsync(string tableName, string id, string typeName, string json, int? expectedVersion, string? versionJsonPath, Action<DbCommand>? appendFilters, CancellationToken ct)
         {
-            await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
             var now = MetadataSupport.UtcNowMicroseconds();
             await using var cmd = this.CreateCommand();
             cmd.CommandText = this.provider.BuildUpdateSql(tableName);
@@ -4322,43 +4466,31 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         async Task<DateTimeOffset> UpsertMergeCoreAsync(string tableName, string id, string typeName, string json, int? expectedVersion, string? versionJsonPath, CancellationToken ct)
         {
-            await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
             json = StripNullProperties(json);
             var now = MetadataSupport.UtcNowMicroseconds();
 
-            if (this.provider.SupportsJsonMergePatch && !this.parent.MustAvoidNativeUpsert(typeName))
+            if (this.parent.UseNativeUpsert(typeName, expectedVersion))
             {
                 await using var cmd = this.CreateCommand();
-                var upsertSql = this.provider.BuildUpsertMergeSql(tableName);
-                if (this.options.TenantIdAccessor != null)
-                {
-                    upsertSql = upsertSql
-                        .Replace("(Id, TypeName, Data, CreatedAt, UpdatedAt)", "(Id, TypeName, TenantId, Data, CreatedAt, UpdatedAt)")
-                        // Match only the leading "(@id, @typeName," so the substitution survives providers
-                // that wrap @data in a cast (Postgres → CAST(@data AS JSONB), DuckDB → CAST(@data AS JSON)).
-                .Replace("(@id, @typeName,", "(@id, @typeName, @tenantId,");
-                    AddParameter(cmd, "@tenantId", this.options.TenantIdAccessor());
-                }
-                if (expectedVersion != null && versionJsonPath != null)
-                {
-                    upsertSql = upsertSql.TrimEnd().TrimEnd(';')
-                        // Use JsonExtractTyped so providers like PostgreSQL emit an explicit cast on the
-                // extracted text (Data #>> '{Version}'::BIGINT); a bare extract returns text and
-                // PG rejects "text = integer" with a 42883 operator-not-exist error.
-                + $" AND {this.provider.JsonExtractTyped("Data", versionJsonPath, typeof(int))} = @expectedVersion;";
-                    AddParameter(cmd, "@expectedVersion", expectedVersion.Value);
-                }
-                cmd.CommandText = upsertSql;
+                cmd.CommandText = this.provider.BuildUpsertMergeSql(tableName);
                 AddParameter(cmd, "@id", id);
                 AddParameter(cmd, "@typeName", typeName);
                 AddParameter(cmd, "@data", json);
                 AddParameter(cmd, "@now", now);
                 this.Log(cmd.CommandText);
-                await this.ExecuteWriteAsync(cmd, id, ct).ConfigureAwait(false);
+                try
+                {
+                    await this.ExecuteWriteAsync(cmd, id, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (this.provider.IsDuplicateKeyException(ex))
+                {
+                    // A lost MERGE insert race (see the root store); the statement failed alone, so retry it.
+                    await this.ExecuteWriteAsync(cmd, id, ct).ConfigureAwait(false);
+                }
                 return now;
             }
 
-            // Fallback for PG / SQL Server. The outer user-owned transaction already
+            // Read-merge-write (PG / SQL Server, and versioned or tenant-scoped upserts). The outer transaction already
             // provides isolation; the row lock from BuildSelectDataForUpdateSql blocks
             // concurrent writers within that transaction's scope.
             try
@@ -4377,7 +4509,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         async Task<bool> SetPropertyCoreAsync(string tableName, string id, string typeName, string jsonPath, object? value, Action<DbCommand>? appendFilters, CancellationToken ct)
         {
-            await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
             var now = MetadataSupport.UtcNowMicroseconds();
             await using var cmd = this.CreateCommand();
             cmd.CommandText = this.provider.BuildSetPropertySql(tableName);
@@ -4401,7 +4532,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
         async Task<bool> RemovePropertyCoreAsync(string tableName, string id, string typeName, string jsonPath, Action<DbCommand>? appendFilters, CancellationToken ct)
         {
-            await this.EnsureTableAsync(tableName, ct).ConfigureAwait(false);
             var now = MetadataSupport.UtcNowMicroseconds();
             await using var cmd = this.CreateCommand();
             cmd.CommandText = this.provider.BuildRemovePropertySql(tableName);
@@ -4507,47 +4637,34 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         public async Task<int> BatchInsert<T>(IEnumerable<T> documents, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         {
             var typeInfo = FindTypeInfo(jsonTypeInfo);
+            var docList = documents as IReadOnlyList<T> ?? documents.ToList();
+            if (docList.Count == 0)
+                return 0;
+
+            // Same gate as the root store: the multi-row insert carries no tenant column, sidecar sync, temporal
+            // history or per-document interceptors, so any type needing one of those inserts document by document.
+            if (!IsBatchFastEligible(this.options, typeof(T)))
+            {
+                foreach (var document in docList)
+                    await this.Insert(document, typeInfo, cancellationToken).ConfigureAwait(false);
+                return docList.Count;
+            }
+
             var accessor = this.idCache.GetOrCreate(typeInfo);
             var tableName = this.ResolveTableName<T>();
             var typeName = this.ResolveTypeName<T>();
-            var versionMapping = this.ResolveVersionMapping<T>();
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
-
-            var docList = documents as IReadOnlyList<T> ?? documents.ToList();
-
-            // Per-doc BeforeWrite before serialization in the core.
-            DocumentWriteContext[]? ctxs = null;
-            if (this.options.Interceptors.HasPerDoc)
-            {
-                var mutable = docList.ToList();
-                ctxs = await this.options.Interceptors.BeforeWriteBatch(mutable, typeName, this, DocumentOperationScope.CurrentServices, cancellationToken, doc => SerializeDocument((T)doc, typeInfo, this.jsonOptions)).ConfigureAwait(false);
-                docList = mutable;
-            }
-
             var count = await BatchInsertCoreAsync(
                 tableName, typeName, docList, accessor, typeInfo,
                 this.jsonOptions, this.logging, this.provider,
                 this.CreateCommand,
                 this.GenerateIdAsync,
-                versionMapping,
+                null,
                 this.options.Mappings.ResolveUniqueIndexes(typeof(T)),
                 cancellationToken
             ).ConfigureAwait(false);
 
-            if (count > 0)
-            {
-                var temporalMapping = this.options.ResolveTemporalMapping(typeof(T));
-                for (var i = 0; i < docList.Count; i++)
-                {
-                    var document = docList[i];
-                    var docId = accessor.GetIdAsString(document);
-                    if (temporalMapping != null)
-                        await AppendHistoryCoreAsync(this.CreateCommand, this.provider, temporalMapping, tableName, docId, typeName, TemporalOperation.Inserted, null, this.logging, cancellationToken).ConfigureAwait(false);
-                    if (ctxs != null)
-                        await this.RunAfterWriteAsync(ctxs[i], docId, versionMapping?.GetVersion(document) ?? 1, cancellationToken).ConfigureAwait(false);
-                    this.QueueChange(DocumentChangeType.Inserted, docId, document);
-                }
-            }
+            foreach (var document in docList)
+                this.QueueChange(DocumentChangeType.Inserted, accessor.GetIdAsString(document), document);
             return count;
         }
 
@@ -4737,7 +4854,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
             if (this.provider.SupportsBatchUpsert && IsBatchFastEligible(this.options, typeof(T)))
             {
-                await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
                 foreach (var patch in list)
                     if (accessor.IsDefaultId(patch))
                         throw new InvalidOperationException(
@@ -4776,7 +4892,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
 
             if (IsBatchFastEligible(this.options, typeof(T)))
             {
-                await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
                 var resolved = new List<string>(idList.Count);
                 foreach (var id in idList)
                     resolved.Add(accessor.ResolveId(id));
@@ -4797,8 +4912,11 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         public async Task<bool> SetProperty<T>(object id, Expression<Func<T, object>> property, object? value, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         {
             var typeInfo = FindTypeInfo(jsonTypeInfo);
-            var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var jsonPath = ResolvePropertyPath(property, this.jsonOptions, typeInfo);
+            if (this.parent.PropertyWriteNeedsDocument(typeof(T)))
+                return await this.RewritePropertyAsync(id, jsonPath, remove: false, value, typeInfo, cancellationToken).ConfigureAwait(false);
+
+            var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var tableName = this.ResolveTableName<T>();
             var typeName = this.ResolveTypeName<T>();
             var updated = await this.SetPropertyCoreAsync(tableName, resolvedId, typeName, jsonPath, value, cmd => this.AppendGlobalFilters(cmd, typeInfo), cancellationToken).ConfigureAwait(false);
@@ -4813,8 +4931,11 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         public async Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         {
             var typeInfo = FindTypeInfo(jsonTypeInfo);
-            var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var jsonPath = ResolvePropertyPath(property, this.jsonOptions, typeInfo);
+            if (this.parent.PropertyWriteNeedsDocument(typeof(T)))
+                return await this.RewritePropertyAsync(id, jsonPath, remove: true, null, typeInfo, cancellationToken).ConfigureAwait(false);
+
+            var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var tableName = this.ResolveTableName<T>();
             var typeName = this.ResolveTypeName<T>();
             var updated = await this.RemovePropertyCoreAsync(tableName, resolvedId, typeName, jsonPath, cmd => this.AppendGlobalFilters(cmd, typeInfo), cancellationToken).ConfigureAwait(false);
@@ -4826,13 +4947,28 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             return updated;
         }
 
+        // The whole-document form of SetProperty/RemoveProperty (see PropertyWriteNeedsDocument): read under a row
+        // lock — tenant and global query filters apply, so a hidden document reports false — change the property, and
+        // save through Update, which checks and bumps the version, re-syncs spatial/vector sidecars, appends history
+        // and runs the write interceptors.
+        async Task<bool> RewritePropertyAsync<T>(object id, string jsonPath, bool remove, object? value, JsonTypeInfo<T>? typeInfo, CancellationToken ct) where T : class
+        {
+            var current = await this.GetWithLock(id, LockMode.Update, typeInfo, ct).ConfigureAwait(false);
+            if (current == null)
+                return false;
+
+            var json = ApplyPropertyWrite(SerializeDocument(current, typeInfo, this.jsonOptions), jsonPath, remove, value, this.jsonOptions);
+            var changed = DeserializeDocument(json, typeInfo, this.jsonOptions)!;
+            await this.Update(changed, typeInfo, ct).ConfigureAwait(false);
+            return true;
+        }
+
         public async Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         {
             var typeInfo = FindTypeInfo(jsonTypeInfo);
             var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var tableName = this.ResolveTableName<T>();
             var metadata = MetadataSupport.For(typeInfo, this.jsonOptions);
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             var sql = $"SELECT {MetadataSupport.SelectColumns(metadata)} FROM {Qt(tableName)} WHERE Id = @id AND TypeName = @typeName";
             sql += GetTenantFilter() ?? "";
@@ -4861,7 +4997,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var tableName = this.ResolveTableName<T>();
             var metadata = MetadataSupport.For(typeInfo, this.jsonOptions);
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             var sql = $"SELECT {MetadataSupport.SelectColumns(metadata)} FROM {Qt(tableName)}{this.provider.BuildLockTableHint(lockMode)} WHERE Id = @id AND TypeName = @typeName";
             sql += GetTenantFilter() ?? "";
@@ -4886,7 +5021,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             var typeInfo = FindTypeInfo(jsonTypeInfo);
             var resolvedId = this.idCache.GetOrCreate(typeInfo).ResolveId(id);
             var tableName = this.ResolveTableName<T>();
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             var sql = $"SELECT Data FROM {Qt(tableName)} WHERE Id = @id AND TypeName = @typeName";
             sql += GetTenantFilter() ?? "";
@@ -4912,13 +5046,13 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             var typeInfo = FindTypeInfo(jsonTypeInfo);
             var tableName = this.ResolveTableName<T>();
             var metadata = MetadataSupport.For(typeInfo, this.jsonOptions);
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             var sql = $"SELECT {MetadataSupport.SelectColumns(metadata)} FROM {Qt(tableName)} WHERE TypeName = @typeName{GetTenantFilter() ?? ""} AND ({whereClause})";
             cmd.CommandText = sql + ";";
             AddParameter(cmd, "@typeName", this.ResolveTypeName<T>());
             this.AddTenantParam(cmd);
             BindParameters(cmd, parameters);
+            this.AppendGlobalFilters(cmd, typeInfo);
             this.Log(cmd.CommandText);
             return await ReadRowListAsync<T>(cmd, reader => this.ReadDocument(reader, typeInfo, metadata)!, cancellationToken).ConfigureAwait(false);
         }
@@ -4930,13 +5064,13 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             var typeInfo = FindTypeInfo(jsonTypeInfo);
             var tableName = this.ResolveTableName<T>();
             var metadata = MetadataSupport.For(typeInfo, this.jsonOptions);
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             var sql = $"SELECT {MetadataSupport.SelectColumns(metadata)} FROM {Qt(tableName)} WHERE TypeName = @typeName{GetTenantFilter() ?? ""} AND ({whereClause})";
             cmd.CommandText = sql + ";";
             AddParameter(cmd, "@typeName", this.ResolveTypeName<T>());
             this.AddTenantParam(cmd);
             BindParameters(cmd, parameters);
+            this.AppendGlobalFilters(cmd, typeInfo);
 
             this.Log(cmd.CommandText);
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -4949,7 +5083,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         public async Task<int> Count<T>(string? whereClause = null, object? parameters = null, CancellationToken cancellationToken = default) where T : class
         {
             var tableName = this.ResolveTableName<T>();
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             await using var cmd = this.CreateCommand();
             var sql = $"SELECT COUNT(*) FROM {Qt(tableName)} WHERE TypeName = @typeName";
             sql += GetTenantFilter() ?? "";
@@ -4971,7 +5104,6 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
             var resolvedId = this.idCache.GetOrCreate<T>(null).ResolveId(id);
             var tableName = this.ResolveTableName<T>();
             var typeName = this.ResolveTypeName<T>();
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
             var ctx = this.NewWriteContext<T>(DocumentOperation.Delete, typeName, id, null);
             if (!await this.RunBeforeWriteAsync(ctx, cancellationToken).ConfigureAwait(false))
                 return ctx!.CancelResult;
@@ -5002,7 +5134,15 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
         {
             var tableName = this.ResolveTableName<T>();
             var typeName = this.ResolveTypeName<T>();
-            await this.EnsureTableAsync(tableName, cancellationToken).ConfigureAwait(false);
+
+            // Bulk interceptors run here as on the root store — soft delete turns this Clear into a flag update — with
+            // ctx.Store bound to this transaction so a replacement write commits (or rolls back) with the unit.
+            var pipeline = this.options.Interceptors;
+            var bulkCtx = pipeline.NewBulk<T>(DocumentOperation.Clear, typeName);
+            if (bulkCtx != null)
+                bulkCtx.Store = this;
+            if (!await pipeline.BeforeBulk(bulkCtx, cancellationToken).ConfigureAwait(false))
+                return bulkCtx!.CancelAffected;
 
             // A tenant or a global query filter narrows the delete, which the by-type sidecar clears can't follow.
             var scoped = (this.options.TenantIdAccessor != null || this.options.ResolveQueryFilters(typeof(T)).Count > 0)
@@ -5026,6 +5166,7 @@ public partial class DocumentStore : IDocumentStore, ITemporalDocumentStore, IOb
                 if (rows > 0)
                     await this.parent.ClearSidecarsAsync(this.SidecarSession(), typeof(T), tableName, typeName, cancellationToken).ConfigureAwait(false);
             }
+            await pipeline.AfterBulk(bulkCtx, rows, cancellationToken).ConfigureAwait(false);
             if (rows > 0)
                 this.QueueChange<T>(DocumentChangeType.Cleared, "", null);
             return rows;

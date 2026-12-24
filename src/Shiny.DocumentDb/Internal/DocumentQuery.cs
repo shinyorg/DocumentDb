@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
@@ -451,7 +452,15 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
                     "Ordering by a function such as Distance or a full-text score is not supported for cursors.");
 
             var column = ExpressionLowerer.LowerValue(body, this.jsonOptions, typeInfo, this.computed);
-            var getter = ExpressionInterpreter.Interpret(selector);
+            Func<T, object?> getter = ExpressionInterpreter.Interpret(selector);
+            // A string-stored enum sorts (and is extracted) as its JSON member name, so the cursor must carry that
+            // same text — the numeric value would seek `name > 2` and never advance past the first page.
+            if (EnumJsonStorage.SerializesAsString(body.Type, this.jsonOptions))
+            {
+                var rawGetter = getter;
+                var options = this.jsonOptions;
+                getter = doc => ExpressionLowerer.NormalizeConstant(rawGetter(doc), options);
+            }
             keys.Add(new CursorKey(column, isDescending, getter, this.IsAlwaysWritten(body, typeInfo)));
         }
 
@@ -506,11 +515,9 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
         //   * strict advance on key j (values[j] IS NULL):  no row sorts after a trailing NULL on this key,
         //                                                    so the branch is dead and is skipped entirely.
         PredicateNode? result = null;
-        for (var j = 0; j < keys.Count; j++)
+        // A NULL value is a dead branch under NULLs-last (nothing is strictly after a NULL on this key).
+        foreach (var j in Enumerable.Range(0, keys.Count).Where(j => values[j] is not null))
         {
-            if (values[j] is null)
-                continue; // dead branch under NULLs-last (nothing is strictly after a NULL on this key)
-
             var op = keys[j].Descending ? CompareOp.LessThan : CompareOp.GreaterThan;
             PredicateNode advance = new CompareNode(op, keys[j].Column, new ConstantNode(values[j]));
             PredicateNode term = keys[j].NotNull
@@ -555,7 +562,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
             this.executor,
             this.jsonTypeInfo,
             this.WhereExpressions,
-            this.orderBys,
+            this.BuildOrderByClause,
             selector,
             resultTypeInfo,
             this.paginateOffset,
@@ -1198,7 +1205,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
             var result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             if (result is null or DBNull)
                 return 0d;
-            return Convert.ToDouble(result);
+            return Convert.ToDouble(result, CultureInfo.InvariantCulture);
         }, ct);
     }
 
@@ -1270,7 +1277,7 @@ internal sealed class DocumentQuery<T> : IDocumentQuery<T>, IComputedAwareQuery,
             var result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             if (result is null or DBNull)
                 return (double?)null;
-            return Convert.ToDouble(result);
+            return Convert.ToDouble(result, CultureInfo.InvariantCulture);
         }, ct);
     }
 

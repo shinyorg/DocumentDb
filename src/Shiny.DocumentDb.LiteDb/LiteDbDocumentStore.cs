@@ -183,32 +183,106 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var (typeInfo, typeName, versionMapping) = (write.TypeInfo, write.TypeName, write.VersionMapping);
         document = write.Doc;
 
-        var id = this.ResolveInsertId(write, accessor => this.GenerateId(accessor, typeName));
-        versionMapping?.SetVersion(document, 1);
+        // An int / long id the store generates is max + 1, which a concurrent insert can take first — the insert is
+        // retried with a fresh id when that happens. A caller-supplied id that already exists is an error.
+        var generated = write.Accessor.IsDefaultId(document) && write.Accessor.Kind is IdKind.Int or IdKind.Long;
         var preparedBlobs = this.PrepareBlobs(document);
-        var json = this.SerializeBody(document, typeInfo);
         var collection = this.GetCollection<T>();
-        var compositeId = $"{typeName}:{id}";
-
-        var existing = collection.FindById(compositeId);
-        if (existing != null)
-            throw new InvalidOperationException(
-                $"A document of type '{typeName}' with Id '{id}' already exists.");
-
         var now = DateTimeOffset.UtcNow;
-        var bson = CreateBsonDocument(id, typeName, json, now);
-        var uniqueEntries = this.UniqueEntries(typeName, json, typeInfo);
-        this.Log($"LiteDB INSERT into {this.ResolveCollectionName<T>()} Id={id}");
-        this.WithUniqueTransaction<T>(() =>
+
+        var id = await this.OnDbAsync(() =>
         {
-            this.SyncUniqueEntries<T>(typeName, id, [], uniqueEntries);
-            this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: false);   // blobs first: a crash orphans bytes, never dangles metadata
-            collection.Insert(bson);
-            this.AppendHistory<T>(id, typeName, TemporalOperation.Inserted, json);
-        });
+            for (var attempt = 0; ; attempt++)
+            {
+                var candidate = attempt == 0
+                    ? this.ResolveInsertId(write, accessor => this.GenerateId(accessor, typeName))
+                    : this.RegenerateId(write.Accessor, document, typeName);
+                versionMapping?.SetVersion(document, 1);
+                var json = this.SerializeBody(document, typeInfo);
+                var compositeId = $"{typeName}:{candidate}";
+
+                var duplicate = collection.FindById(compositeId) != null
+                    || !this.TryInsertDocument<T>(collection, candidate, typeName, json, now, preparedBlobs, typeInfo);
+                if (!duplicate)
+                    return candidate;
+                if (!generated || attempt >= AutoIdMaxAttempts)
+                    throw new InvalidOperationException(
+                        $"A document of type '{typeName}' with Id '{candidate}' already exists.");
+            }
+        }).ConfigureAwait(false);
         this.StampWritten(document, typeInfo, now, inserted: true);
         await this.CompleteWriteAsync(write, id, versionMapping?.GetVersion(document) ?? 1, DocumentChangeType.Inserted, document, cancellationToken).ConfigureAwait(false);
     }
+
+    // Retries an int / long auto-id insert (or batch) gets when a concurrent writer claimed the same max + 1.
+    const int AutoIdMaxAttempts = 16;
+
+    // Upper bound on compare-and-set retries when concurrent writers keep changing a document under an update.
+    const int CasMaxAttempts = 16;
+
+    string RegenerateId<T>(IdAccessor<T> accessor, T document, string typeName) where T : class
+    {
+        var id = this.GenerateId(accessor, typeName);
+        accessor.SetId(document, id);
+        return id;
+    }
+
+    // Writes one new document with its unique reservations, blobs and history in a LiteDB transaction begun and ended
+    // on this thread. False when the primary key collided with a concurrent insert of the same id: LiteDB has already
+    // written the data block by then, so the transaction is rolled back. Inside a unit of work (the unit's transaction
+    // is already open, BeginTrans returns false) the collision is thrown instead, failing the unit.
+    bool TryInsertDocument<T>(
+        ILiteCollection<BsonDocument> collection,
+        string id,
+        string typeName,
+        string json,
+        DateTimeOffset now,
+        IReadOnlyList<PreparedBlobRow> preparedBlobs,
+        JsonTypeInfo<T>? typeInfo,
+        TemporalOperation historyOperation = TemporalOperation.Inserted) where T : class
+    {
+        var uniqueEntries = this.UniqueEntries(typeName, json, typeInfo);
+        this.Log($"LiteDB INSERT into {this.ResolveCollectionName<T>()} Id={id}");
+        var owns = this.db.BeginTrans();
+        try
+        {
+            collection.Insert(CreateBsonDocument(id, typeName, json, now));
+        }
+        catch (LiteException ex) when (owns && ex.ErrorCode == LiteException.INDEX_DUPLICATE_KEY)
+        {
+            this.db.Rollback();
+            return false;
+        }
+        catch
+        {
+            if (owns)
+                this.db.Rollback();
+            throw;
+        }
+
+        try
+        {
+            this.SyncUniqueEntries<T>(typeName, id, [], uniqueEntries);
+            this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: false);
+            this.AppendHistory<T>(id, typeName, historyOperation, json);
+            if (owns)
+                this.db.Commit();
+            return true;
+        }
+        catch
+        {
+            if (owns)
+                this.db.Rollback();
+            throw;
+        }
+    }
+
+    // Atomic compare-and-set of a document body: LiteDB evaluates the predicate under the collection's write lock, so
+    // the body is replaced only while it still equals the one the caller read. False when it changed (or vanished).
+    static bool TryReplaceData(ILiteCollection<BsonDocument> collection, string compositeId, string expectedData, string newData, string updatedAt)
+        => collection.UpdateMany(
+            BsonExpression.Create("{ _id: $._id, Id: $.Id, TypeName: $.TypeName, Data: @0, CreatedAt: $.CreatedAt, UpdatedAt: @1 }", newData, updatedAt),
+            BsonExpression.Create("_id = @0 AND Data = @1", compositeId, expectedData)) == 1;
 
     public Task<int> BatchInsert<T>(IEnumerable<T> documents, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("batch_insert", typeof(T).Name, () => this.BatchInsertImpl(documents, jsonTypeInfo, cancellationToken), r => r);
@@ -232,95 +306,129 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
             docList = mutableDocs;
         }
 
-        var bsonDocs = new List<BsonDocument>();
-        var inserted = new List<(string id, T document, string json)>();
-        var now = DateTimeOffset.UtcNow;
-        long nextInt = -1;
-
-        foreach (var document in docList)
-        {
-            string id;
-            if (accessor.IsDefaultId(document))
-            {
-                if (accessor.Kind == IdKind.String)
-                    throw new InvalidOperationException(
-                        $"Insert requires a non-empty string Id on '{typeof(T).Name}'. " +
-                        "String Id properties are not auto-generated during Insert.");
-
-                if (accessor.Kind is IdKind.Int or IdKind.Long)
-                {
-                    if (nextInt < 0)
-                    {
-                        var seed = this.GenerateId(accessor, typeName);
-                        nextInt = long.Parse(seed, CultureInfo.InvariantCulture);
-                    }
-                    else
-                    {
-                        nextInt++;
-                    }
-                    id = nextInt.ToString(CultureInfo.InvariantCulture);
-                }
-                else
-                {
-                    id = this.GenerateId(accessor, typeName);
-                }
-                accessor.SetId(document, id);
-            }
-            else
-            {
-                id = accessor.GetIdAsString(document);
-            }
-
-            versionMapping?.SetVersion(document, 1);
-            var json = this.SerializeBody(document, typeInfo);
-            bsonDocs.Add(CreateBsonDocument(id, typeName, json, now));
-            inserted.Add((id, document, json));
-        }
-
-        if (bsonDocs.Count == 0)
+        if (docList.Count == 0)
             return 0;
 
-        this.db.BeginTrans();
-        int count;
-        try
+        // Which documents get a store-generated id — remembered so a retry after a concurrent auto-id collision
+        // regenerates exactly those.
+        var generate = docList.Select(d => accessor.IsDefaultId(d)).ToArray();
+        if (accessor.Kind == IdKind.String && generate.Any(g => g))
+            throw new InvalidOperationException(
+                $"Insert requires a non-empty string Id on '{typeof(T).Name}'. " +
+                "String Id properties are not auto-generated during Insert.");
+
+        var now = DateTimeOffset.UtcNow;
+        var inserted = await this.OnDbAsync(() =>
         {
-            // Check for duplicates
-            foreach (var doc in bsonDocs)
+            for (var attempt = 0; ; attempt++)
             {
-                var existing = collection.FindById(doc["_id"]);
-                if (existing != null)
-                {
-                    this.db.Rollback();
+                var batch = this.PrepareBatch(docList, generate, accessor, versionMapping, typeInfo, typeName, now);
+                var outcome = this.TryInsertBatch<T>(collection, batch, typeName, typeInfo, now);
+                if (outcome != null)
+                    return outcome;
+                if (attempt >= AutoIdMaxAttempts)
                     throw new InvalidOperationException(
-                        $"A document of type '{typeName}' has a duplicate Id in the batch.");
-                }
+                        $"Could not generate unique Ids for a batch of '{typeName}' documents; concurrent inserts kept taking them.");
             }
+        }).ConfigureAwait(false);
 
-            // Claimed in order, so a value repeated inside the batch collides with its earlier occurrence.
-            foreach (var (id, _, json) in inserted)
-                this.SyncUniqueEntries<T>(typeName, id, [], this.UniqueEntries(typeName, json, typeInfo));
-
-            this.Log($"LiteDB BATCH INSERT {bsonDocs.Count} docs into {this.ResolveCollectionName<T>()}");
-            count = collection.InsertBulk(bsonDocs);
-            for (var i = 0; i < inserted.Count; i++)
-            {
-                this.AppendHistory<T>(inserted[i].id, typeName, TemporalOperation.Inserted, inserted[i].json);
-                // Stamp before AfterWrite, as the single-document Insert does, so a hook sees the written metadata.
-                this.StampWritten(inserted[i].document, typeInfo, now, inserted: true);
-                if (ctxs != null)
-                    await this.RunAfterWriteAsync(ctxs[i], inserted[i].id, versionMapping?.GetVersion(inserted[i].document) ?? 1, cancellationToken).ConfigureAwait(false);
-            }
-            this.db.Commit();
-        }
-        catch
+        // AfterWrite runs once the batch has committed, as it does for a single Insert — never between BeginTrans and
+        // Commit, where an awaited interceptor would resume on another thread outside the LiteDB transaction.
+        for (var i = 0; i < inserted.Count; i++)
         {
-            this.db.Rollback();
-            throw;
+            this.StampWritten(inserted[i].document, typeInfo, now, inserted: true);
+            if (ctxs != null)
+                await this.RunAfterWriteAsync(ctxs[i], inserted[i].id, versionMapping?.GetVersion(inserted[i].document) ?? 1, cancellationToken).ConfigureAwait(false);
         }
 
         foreach (var (id, document, _) in inserted)
             this.PublishChange(DocumentChangeType.Inserted, id, document);
-        return count;
+        return inserted.Count;
+    }
+
+    List<(string id, T document, string json)> PrepareBatch<T>(
+        IReadOnlyList<T> docList,
+        bool[] generate,
+        IdAccessor<T> accessor,
+        VersionMapping? versionMapping,
+        JsonTypeInfo<T>? typeInfo,
+        string typeName,
+        DateTimeOffset now) where T : class
+    {
+        var batch = new List<(string id, T document, string json)>(docList.Count);
+        long nextInt = -1;
+        for (var i = 0; i < docList.Count; i++)
+        {
+            var document = docList[i];
+            string id;
+            if (!generate[i])
+            {
+                id = accessor.GetIdAsString(document);
+            }
+            else if (accessor.Kind is IdKind.Int or IdKind.Long)
+            {
+                nextInt = nextInt < 0 ? long.Parse(this.GenerateId(accessor, typeName), CultureInfo.InvariantCulture) : nextInt + 1;
+                id = nextInt.ToString(CultureInfo.InvariantCulture);
+                accessor.SetId(document, id);
+            }
+            else
+            {
+                id = this.GenerateId(accessor, typeName);
+                accessor.SetId(document, id);
+            }
+
+            versionMapping?.SetVersion(document, 1);
+            batch.Add((id, document, this.SerializeBody(document, typeInfo)));
+        }
+        return batch;
+    }
+
+    // Inserts the whole batch in one LiteDB transaction (begun and committed on this thread). Null when a store-generated
+    // id collided with a concurrent insert — the transaction is rolled back and the caller regenerates and retries.
+    List<(string id, T document, string json)>? TryInsertBatch<T>(
+        ILiteCollection<BsonDocument> collection,
+        List<(string id, T document, string json)> batch,
+        string typeName,
+        JsonTypeInfo<T>? typeInfo,
+        DateTimeOffset now) where T : class
+    {
+        if (batch.Select(b => b.id).Distinct(StringComparer.Ordinal).Count() != batch.Count)
+            throw new InvalidOperationException(
+                $"A document of type '{typeName}' has a duplicate Id in the batch.");
+
+        // Inside a unit of work the unit's transaction is already open on this thread (BeginTrans returns false): the
+        // batch joins it and the unit decides the outcome.
+        var owns = this.db.BeginTrans();
+        try
+        {
+            var existing = batch.Where(b => collection.FindById($"{typeName}:{b.id}") != null).Select(b => b.id).FirstOrDefault();
+            if (existing != null)
+                throw new InvalidOperationException(
+                    $"A document of type '{typeName}' with Id '{existing}' already exists.");
+
+            // Claimed in order, so a value repeated inside the batch collides with its earlier occurrence.
+            foreach (var (id, _, json) in batch)
+                this.SyncUniqueEntries<T>(typeName, id, [], this.UniqueEntries(typeName, json, typeInfo));
+
+            this.Log($"LiteDB BATCH INSERT {batch.Count} docs into {this.ResolveCollectionName<T>()}");
+            collection.InsertBulk(batch.Select(b => CreateBsonDocument(b.id, typeName, b.json, now)));
+            foreach (var (id, _, json) in batch)
+                this.AppendHistory<T>(id, typeName, TemporalOperation.Inserted, json);
+            if (owns)
+                this.db.Commit();
+            return batch;
+        }
+        catch (LiteException ex) when (owns && ex.ErrorCode == LiteException.INDEX_DUPLICATE_KEY)
+        {
+            this.db.Rollback();
+            return null;
+        }
+        catch
+        {
+            if (owns)
+                this.db.Rollback();
+            throw;
+        }
     }
 
     public Task Update<T>(T document, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -337,43 +445,54 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var id = this.RequireDocumentId(write);
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{id}";
-
-        var existing = collection.FindById(compositeId);
-        if (existing == null)
-            throw new InvalidOperationException(
-                $"No document of type '{typeName}' with Id '{id}' was found to update.");
-
-        if (!this.PassesFiltersForStored<T>(existing, typeInfo))
-            throw new InvalidOperationException(
-                $"No document of type '{typeName}' with Id '{id}' was found to update.");
-
-        if (versionMapping != null)
-        {
-            var expectedVersion = versionMapping.GetVersion(document);
-            var storedData = existing["Data"].AsString;
-            var storedNode = JsonNode.Parse(storedData)!.AsObject();
-            var storedVersion = storedNode[versionMapping.JsonPath]?.GetValue<int>() ?? 0;
-            if (storedVersion != expectedVersion)
-                throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
-            versionMapping.SetVersion(document, expectedVersion + 1);
-        }
-
-        var uniqueBefore = this.UniqueEntries(typeName, existing["Data"].AsString, typeInfo);
         var preparedBlobs = this.PrepareBlobs(document);
-        var json = this.SerializeBody(document, typeInfo);
-        var uniqueAfter = this.UniqueEntries(typeName, json, typeInfo);
-        var now = DateTimeOffset.UtcNow;
-        existing["Data"] = json;
-        existing["UpdatedAt"] = ToEnvelopeTimestamp(now);
+        var expectedVersion = versionMapping?.GetVersion(document) ?? 0;
 
-        this.Log($"LiteDB UPDATE {this.ResolveCollectionName<T>()} Id={id}");
-        this.WithUniqueTransaction<T>(() =>
+        // Read, version-check and write as one compare-and-set: the body is replaced only while it is still the one the
+        // version was checked against, so a concurrent update can't slip in between (a lost update). When it did change,
+        // the check is redone against the new body — a versioned type then fails with ConcurrencyException.
+        var now = await this.OnDbAsync(() =>
         {
-            this.SyncUniqueEntries<T>(typeName, id, uniqueBefore, uniqueAfter);
-            this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: true);
-            collection.Update(existing);
-            this.AppendHistory<T>(id, typeName, TemporalOperation.Updated, json);
-        });
+            for (var attempt = 0; ; attempt++)
+            {
+                var existing = collection.FindById(compositeId);
+                if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
+                    throw new InvalidOperationException(
+                        $"No document of type '{typeName}' with Id '{id}' was found to update.");
+
+                var storedData = existing["Data"].AsString;
+                if (versionMapping != null)
+                {
+                    var storedVersion = JsonNode.Parse(storedData)!.AsObject()[versionMapping.JsonPath]?.GetValue<int>() ?? 0;
+                    if (storedVersion != expectedVersion)
+                        throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
+                    versionMapping.SetVersion(document, expectedVersion + 1);
+                }
+
+                var uniqueBefore = this.UniqueEntries(typeName, storedData, typeInfo);
+                var json = this.SerializeBody(document, typeInfo);
+                var uniqueAfter = this.UniqueEntries(typeName, json, typeInfo);
+                var stamp = DateTimeOffset.UtcNow;
+
+                this.Log($"LiteDB UPDATE {this.ResolveCollectionName<T>()} Id={id}");
+                var written = this.WithTransaction(() =>
+                {
+                    if (!TryReplaceData(collection, compositeId, storedData, json, ToEnvelopeTimestamp(stamp)))
+                        return false;
+                    this.SyncUniqueEntries<T>(typeName, id, uniqueBefore, uniqueAfter);
+                    this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: true);
+                    this.AppendHistory<T>(id, typeName, TemporalOperation.Updated, json);
+                    return true;
+                });
+                if (written)
+                    return stamp;
+
+                versionMapping?.SetVersion(document, expectedVersion);
+                if (attempt >= CasMaxAttempts)
+                    throw new InvalidOperationException(
+                        $"Document '{id}' of type '{typeName}' kept changing while it was being updated. Retry the write.");
+            }
+        }).ConfigureAwait(false);
         this.StampWritten(document, typeInfo, now, inserted: false);
         await this.CompleteWriteAsync(write, id, versionMapping?.GetVersion(document), DocumentChangeType.Updated, document, cancellationToken).ConfigureAwait(false);
     }
@@ -399,60 +518,66 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var preparedBlobs = this.PrepareBlobs(patch);
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{id}";
+        var callerVersion = versionMapping?.GetVersion(patch) ?? 0;
 
-        var existing = collection.FindById(compositeId);
-        var now = DateTimeOffset.UtcNow;
+        // Read-merge-write as a compare-and-set: the merge is written only while the stored body is still the one it
+        // was computed from, and a concurrent first insert of the same id turns this attempt into a merge on retry.
+        var (now, inserted) = await this.OnDbAsync(() =>
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                versionMapping?.SetVersion(patch, callerVersion);
+                var existing = collection.FindById(compositeId);
+                var stamp = DateTimeOffset.UtcNow;
+                bool written;
+                if (existing == null)
+                {
+                    versionMapping?.SetVersion(patch, 1);
+                    var patchJson = StripNullProperties(this.SerializeBody(patch, typeInfo));
+                    written = this.TryInsertDocument<T>(collection, id, typeName, patchJson, stamp, preparedBlobs, typeInfo, TemporalOperation.Updated);
+                }
+                else
+                {
+                    var originalJson = existing["Data"].AsString;
+                    if (versionMapping != null)
+                    {
+                        var storedVersion = JsonNode.Parse(originalJson)!.AsObject()[versionMapping.JsonPath]?.GetValue<int>() ?? 0;
+                        if (callerVersion > 0 && storedVersion != callerVersion)
+                            throw new ConcurrencyException(typeName, id, callerVersion, storedVersion);
+                        versionMapping.SetVersion(patch, storedVersion + 1);
+                    }
 
-        if (existing == null)
-        {
-            versionMapping?.SetVersion(patch, 1);
-            var patchJson = this.SerializeBody(patch, typeInfo);
-            patchJson = StripNullProperties(patchJson);
-            var bson = CreateBsonDocument(id, typeName, patchJson, now);
-            var uniqueAfter = this.UniqueEntries(typeName, patchJson, typeInfo);
-            this.Log($"LiteDB UPSERT (insert) {this.ResolveCollectionName<T>()} Id={id}");
-            this.WithUniqueTransaction<T>(() =>
-            {
-                this.SyncUniqueEntries<T>(typeName, id, [], uniqueAfter);
-                this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: false);
-                collection.Insert(bson);
-            });
-        }
-        else
-        {
-            if (versionMapping != null)
-            {
-                var expectedVersion = versionMapping.GetVersion(patch);
-                var storedData = existing["Data"].AsString;
-                var storedNode = JsonNode.Parse(storedData)!.AsObject();
-                var storedVersion = storedNode[versionMapping.JsonPath]?.GetValue<int>() ?? 0;
-                if (expectedVersion > 0 && storedVersion != expectedVersion)
-                    throw new ConcurrencyException(typeName, id, expectedVersion, storedVersion);
-                versionMapping.SetVersion(patch, storedVersion + 1);
+                    var patchJson = StripNullProperties(this.SerializeBody(patch, typeInfo));
+                    var merged = MergeJson(originalJson, patchJson);
+                    // The merged body, not the patch, is what the document holds afterwards.
+                    var uniqueBefore = this.UniqueEntries(typeName, originalJson, typeInfo);
+                    var uniqueAfter = this.UniqueEntries(typeName, merged, typeInfo);
+
+                    this.Log($"LiteDB UPSERT (merge) {this.ResolveCollectionName<T>()} Id={id}");
+                    written = this.WithTransaction(() =>
+                    {
+                        if (!TryReplaceData(collection, compositeId, originalJson, merged, ToEnvelopeTimestamp(stamp)))
+                            return false;
+                        this.SyncUniqueEntries<T>(typeName, id, uniqueBefore, uniqueAfter);
+                        this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: false);
+                        this.AppendHistory<T>(id, typeName, TemporalOperation.Updated, merged);
+                        return true;
+                    });
+                }
+                if (written)
+                    return (stamp, existing == null);
+
+                if (attempt >= CasMaxAttempts)
+                {
+                    versionMapping?.SetVersion(patch, callerVersion);
+                    throw new InvalidOperationException(
+                        $"Document '{id}' of type '{typeName}' kept changing while it was being upserted. Retry the write.");
+                }
             }
+        }).ConfigureAwait(false);
 
-            var patchJson = this.SerializeBody(patch, typeInfo);
-            patchJson = StripNullProperties(patchJson);
-            var originalJson = existing["Data"].AsString;
-            var merged = MergeJson(originalJson, patchJson);
-            // The merged body, not the patch, is what the document holds afterwards.
-            var uniqueBefore = this.UniqueEntries(typeName, originalJson, typeInfo);
-            var uniqueAfter = this.UniqueEntries(typeName, merged, typeInfo);
-            existing["Data"] = merged;
-            existing["UpdatedAt"] = ToEnvelopeTimestamp(now);
-
-            this.Log($"LiteDB UPSERT (merge) {this.ResolveCollectionName<T>()} Id={id}");
-            this.WithUniqueTransaction<T>(() =>
-            {
-                this.SyncUniqueEntries<T>(typeName, id, uniqueBefore, uniqueAfter);
-                this.SyncBlobs<T>(id, typeName, preparedBlobs, prune: false);
-                collection.Update(existing);
-            });
-        }
-
-        this.AppendHistory<T>(id, typeName, TemporalOperation.Updated, null);
         // Unlike a relational upsert, the branch taken is known here — CreatedAt is stamped only when this created the row.
-        this.StampWritten(patch, typeInfo, now, inserted: existing == null);
+        this.StampWritten(patch, typeInfo, now, inserted);
         await this.CompleteWriteAsync(write, id, versionMapping?.GetVersion(patch), DocumentChangeType.Updated, patch, cancellationToken).ConfigureAwait(false);
     }
 
@@ -470,29 +595,32 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{resolvedId}";
 
-        var existing = collection.FindById(compositeId);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
-            return Task.FromResult(false);
-
-        var dataJson = existing["Data"].AsString;
-        var node = JsonNode.Parse(dataJson)!.AsObject();
-        Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-
-        var updatedJson = node.ToJsonString();
-        var uniqueBefore = this.UniqueEntries(typeName, dataJson, typeInfo);
-        var uniqueAfter = this.UniqueEntries(typeName, updatedJson, typeInfo);
-        existing["Data"] = updatedJson;
-        existing["UpdatedAt"] = ToEnvelopeTimestamp(DateTimeOffset.UtcNow);
-
-        this.Log($"LiteDB SET PROPERTY {this.ResolveCollectionName<T>()} Id={resolvedId} Path={jsonPath}");
-        this.WithUniqueTransaction<T>(() =>
+        return this.OnDbAsync<bool>(() =>
         {
-            this.SyncUniqueEntries<T>(typeName, resolvedId, uniqueBefore, uniqueAfter);
-            collection.Update(existing);
+            var existing = collection.FindById(compositeId);
+            if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
+                return false;
+
+            var dataJson = existing["Data"].AsString;
+            var node = JsonNode.Parse(dataJson)!.AsObject();
+            Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
+
+            var updatedJson = node.ToJsonString();
+            var uniqueBefore = this.UniqueEntries(typeName, dataJson, typeInfo);
+            var uniqueAfter = this.UniqueEntries(typeName, updatedJson, typeInfo);
+            existing["Data"] = updatedJson;
+            existing["UpdatedAt"] = ToEnvelopeTimestamp(DateTimeOffset.UtcNow);
+
+            this.Log($"LiteDB SET PROPERTY {this.ResolveCollectionName<T>()} Id={resolvedId} Path={jsonPath}");
+            this.WithUniqueTransaction<T>(() =>
+            {
+                this.SyncUniqueEntries<T>(typeName, resolvedId, uniqueBefore, uniqueAfter);
+                collection.Update(existing);
+            });
+            this.AppendHistory<T>(resolvedId, typeName, TemporalOperation.Updated, null);
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+            return true;
         });
-        this.AppendHistory<T>(resolvedId, typeName, TemporalOperation.Updated, null);
-        this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
-        return Task.FromResult(true);
     }
 
     public Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -507,29 +635,32 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{resolvedId}";
 
-        var existing = collection.FindById(compositeId);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
-            return Task.FromResult(false);
-
-        var dataJson = existing["Data"].AsString;
-        var node = JsonNode.Parse(dataJson)!.AsObject();
-        RemoveNestedProperty(node, jsonPath);
-
-        var updatedJson = node.ToJsonString();
-        var uniqueBefore = this.UniqueEntries(typeName, dataJson, typeInfo);
-        var uniqueAfter = this.UniqueEntries(typeName, updatedJson, typeInfo);
-        existing["Data"] = updatedJson;
-        existing["UpdatedAt"] = ToEnvelopeTimestamp(DateTimeOffset.UtcNow);
-
-        this.Log($"LiteDB REMOVE PROPERTY {this.ResolveCollectionName<T>()} Id={resolvedId} Path={jsonPath}");
-        this.WithUniqueTransaction<T>(() =>
+        return this.OnDbAsync<bool>(() =>
         {
-            this.SyncUniqueEntries<T>(typeName, resolvedId, uniqueBefore, uniqueAfter);
-            collection.Update(existing);
+            var existing = collection.FindById(compositeId);
+            if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
+                return false;
+
+            var dataJson = existing["Data"].AsString;
+            var node = JsonNode.Parse(dataJson)!.AsObject();
+            RemoveNestedProperty(node, jsonPath);
+
+            var updatedJson = node.ToJsonString();
+            var uniqueBefore = this.UniqueEntries(typeName, dataJson, typeInfo);
+            var uniqueAfter = this.UniqueEntries(typeName, updatedJson, typeInfo);
+            existing["Data"] = updatedJson;
+            existing["UpdatedAt"] = ToEnvelopeTimestamp(DateTimeOffset.UtcNow);
+
+            this.Log($"LiteDB REMOVE PROPERTY {this.ResolveCollectionName<T>()} Id={resolvedId} Path={jsonPath}");
+            this.WithUniqueTransaction<T>(() =>
+            {
+                this.SyncUniqueEntries<T>(typeName, resolvedId, uniqueBefore, uniqueAfter);
+                collection.Update(existing);
+            });
+            this.AppendHistory<T>(resolvedId, typeName, TemporalOperation.Updated, null);
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+            return true;
         });
-        this.AppendHistory<T>(resolvedId, typeName, TemporalOperation.Updated, null);
-        this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
-        return Task.FromResult(true);
     }
 
     public Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -543,15 +674,18 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{resolvedId}";
 
-        this.Log($"LiteDB GET {this.ResolveCollectionName<T>()} Id={resolvedId}");
-        var doc = collection.FindById(compositeId);
-        if (doc == null)
-            return Task.FromResult<T?>(null);
+        return this.OnDbAsync<T?>(() =>
+        {
+            this.Log($"LiteDB GET {this.ResolveCollectionName<T>()} Id={resolvedId}");
+            var doc = collection.FindById(compositeId);
+            if (doc == null)
+                return null;
 
-        var deserialized = this.Materialize(doc, typeInfo);
-        if (deserialized != null && !this.PassesGlobalFilters(deserialized))
-            return Task.FromResult<T?>(null);
-        return Task.FromResult(deserialized);
+            var deserialized = this.Materialize(doc, typeInfo);
+            if (deserialized != null && !this.PassesGlobalFilters(deserialized))
+                return null;
+            return deserialized;
+        });
     }
 
     public Task<JsonPatchDocument<T>?> GetDiff<T>(object id, T modified, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -565,14 +699,17 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{resolvedId}";
 
-        var doc = collection.FindById(compositeId);
-        if (doc == null || !this.PassesFiltersForStored<T>(doc, typeInfo))
-            return Task.FromResult<JsonPatchDocument<T>?>(null);
+        return this.OnDbAsync<JsonPatchDocument<T>?>(() =>
+        {
+            var doc = collection.FindById(compositeId);
+            if (doc == null || !this.PassesFiltersForStored<T>(doc, typeInfo))
+                return null;
 
-        var originalJson = doc["Data"].AsString;
-        var modifiedJson = this.SerializeBody(modified, typeInfo);
-        var patch = JsonDiff.CreatePatch<T>(originalJson, modifiedJson, this.jsonOptions);
-        return Task.FromResult<JsonPatchDocument<T>?>(patch);
+            var originalJson = doc["Data"].AsString;
+            var modifiedJson = this.SerializeBody(modified, typeInfo);
+            var patch = JsonDiff.CreatePatch<T>(originalJson, modifiedJson, this.jsonOptions);
+            return patch;
+        });
     }
 
     public Task<IReadOnlyList<T>> Query<T>(string whereClause, JsonTypeInfo<T>? jsonTypeInfo = null, object? parameters = null, CancellationToken cancellationToken = default) where T : class
@@ -592,19 +729,22 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var typeName = this.ResolveTypeName<T>();
         var collection = this.GetCollection<T>();
 
-        this.Log($"LiteDB COUNT {this.ResolveCollectionName<T>()}");
-        var hasFilters = this.options.ResolveQueryFilters(typeof(T)).Count > 0;
-        if (!hasFilters)
+        return this.OnDbAsync<int>(() =>
         {
-            var fastCount = collection.Count(LiteDB.Query.EQ("TypeName", typeName));
-            return Task.FromResult(fastCount);
-        }
-        var docs = collection.Find(LiteDB.Query.EQ("TypeName", typeName));
-        var count = 0;
-        foreach (var d in docs)
-            if (this.PassesFiltersForStored<T>(d, null))
-                count++;
-        return Task.FromResult(count);
+            this.Log($"LiteDB COUNT {this.ResolveCollectionName<T>()}");
+            var hasFilters = this.options.ResolveQueryFilters(typeof(T)).Count > 0;
+            if (!hasFilters)
+            {
+                var fastCount = collection.Count(LiteDB.Query.EQ("TypeName", typeName));
+                return fastCount;
+            }
+            var docs = collection.Find(LiteDB.Query.EQ("TypeName", typeName));
+            var count = 0;
+            foreach (var d in docs)
+                if (this.PassesFiltersForStored<T>(d, null))
+                    count++;
+            return count;
+        });
     }
 
     public Task<bool> Remove<T>(object id, CancellationToken cancellationToken = default) where T : class
@@ -620,23 +760,30 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var collection = this.GetCollection<T>();
         var compositeId = $"{typeName}:{resolvedId}";
 
-        var existing = collection.FindById(compositeId);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, null))
-            return false;
-
-        this.Log($"LiteDB DELETE {this.ResolveCollectionName<T>()} Id={resolvedId}");
-        var uniqueBefore = this.UniqueEntries<T>(typeName, existing["Data"].AsString, null);
-        var deleted = this.WithUniqueTransaction<T, bool>(() =>
+        var deleted = await this.OnDbAsync(() =>
         {
-            var removed = collection.Delete(compositeId);
+            var existing = collection.FindById(compositeId);
+            if (existing == null || !this.PassesFiltersForStored<T>(existing, null))
+                return false;
+
+            this.Log($"LiteDB DELETE {this.ResolveCollectionName<T>()} Id={resolvedId}");
+            var uniqueBefore = this.UniqueEntries<T>(typeName, existing["Data"].AsString, null);
+            var removed = this.WithUniqueTransaction<T, bool>(() =>
+            {
+                var removed = collection.Delete(compositeId);
+                if (removed)
+                    this.SyncUniqueEntries<T>(typeName, resolvedId, uniqueBefore, []);
+                return removed;
+            });
             if (removed)
-                this.SyncUniqueEntries<T>(typeName, resolvedId, uniqueBefore, []);
+            {
+                this.DeleteBlobs<T>(resolvedId, typeName);
+                this.AppendHistory<T>(resolvedId, typeName, TemporalOperation.Removed, null);
+            }
             return removed;
-        });
+        }).ConfigureAwait(false);
         if (deleted)
         {
-            this.DeleteBlobs<T>(resolvedId, typeName);
-            this.AppendHistory<T>(resolvedId, typeName, TemporalOperation.Removed, null);
             await this.CompleteWriteAsync<T>(write, resolvedId, null, DocumentChangeType.Removed, null, cancellationToken, contextId: id).ConfigureAwait(false);
         }
         return deleted;
@@ -656,7 +803,7 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
             return bulkCtx!.CancelAffected;
 
         this.Log($"LiteDB CLEAR {this.ResolveCollectionName<T>()}");
-        var count = this.WithUniqueTransaction<T, int>(() =>
+        var count = await this.OnDbAsync(() => this.WithUniqueTransaction<T, int>(() =>
         {
             if (!hasFilters)
             {
@@ -676,7 +823,7 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
                 }
             }
             return deleted;
-        });
+        })).ConfigureAwait(false);
         await this.RunAfterBulkAsync(bulkCtx, count, cancellationToken).ConfigureAwait(false);
         if (count > 0)
             this.PublishChange<T>(DocumentChangeType.Cleared, "", null);
@@ -691,32 +838,39 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
     Task IUnitOfWorkEngine.RunUnitAsync(Func<IDocumentStore, CancellationToken, Task> work, CancellationToken cancellationToken)
         => this.Tracker.Track("transaction", "(transaction)", () => this.RunUnitAsyncImpl(work, cancellationToken));
 
-    Task RunUnitAsyncImpl(Func<IDocumentStore, CancellationToken, Task> work, CancellationToken cancellationToken)
+    async Task RunUnitAsyncImpl(Func<IDocumentStore, CancellationToken, Task> work, CancellationToken cancellationToken)
     {
-        this.db.BeginTrans();
-        // Buffer change notifications until the transaction commits.
+        if (this.unitThread.Value != null)
+            throw new InvalidOperationException("Nested sessions / units of work are not supported inside a transaction.");
+
+        // The unit's transaction lives on its own thread (see LiteDbDocumentStore.Threading): BeginTrans, every LiteDB
+        // call the unit's operations make, and Commit / Rollback all run there however the unit's awaits resume.
+        using var unit = new LiteDbTransactionThread();
+        await unit.Run(() => this.db.BeginTrans()).ConfigureAwait(false);
+
+        // Buffer change notifications until the transaction commits. Both AsyncLocals are set inside this async
+        // method, so they flow into the unit's work and are gone again once it returns.
         var buffer = new List<Action>();
         this.PendingChanges.Value = buffer;
+        this.unitThread.Value = unit;
         try
         {
-            // Create a transactional view that shares the same LiteDatabase instance
-            var txStore = new LiteDbTransactionalStore(this);
-            work(txStore, cancellationToken).GetAwaiter().GetResult();
-            this.db.Commit();
+            await work(new LiteDbTransactionalStore(this), cancellationToken).ConfigureAwait(false);
+            await unit.Run(() => this.db.Commit()).ConfigureAwait(false);
         }
         catch
         {
-            this.db.Rollback();
+            await unit.Run(() => this.db.Rollback()).ConfigureAwait(false);
             throw;
         }
         finally
         {
+            this.unitThread.Value = null;
             this.PendingChanges.Value = null;
         }
 
         foreach (var emit in buffer)
             emit();
-        return Task.CompletedTask;
     }
 
     public Task Backup(string destinationPath, CancellationToken cancellationToken = default)
@@ -736,7 +890,14 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
 
     // ── Internal helpers used by LiteDbDocumentQuery ────────────────────
 
-    internal IEnumerable<T> LoadDocuments<T>(string typeName, JsonTypeInfo<T>? typeInfo) where T : class
+    // Query candidates: streamed lazily outside a unit of work; inside one they are read on the unit's thread (so the
+    // query sees the unit's own uncommitted writes) and buffered.
+    internal async Task<IEnumerable<T>> LoadDocumentsAsync<T>(string typeName, JsonTypeInfo<T>? typeInfo) where T : class
+        => this.unitThread.Value == null
+            ? this.LoadDocuments(typeName, typeInfo)
+            : await this.OnDbAsync(() => this.LoadDocuments(typeName, typeInfo).ToList()).ConfigureAwait(false);
+
+    IEnumerable<T> LoadDocuments<T>(string typeName, JsonTypeInfo<T>? typeInfo) where T : class
     {
         var collection = this.GetCollection<T>();
         var docs = collection.Find(LiteDB.Query.EQ("TypeName", typeName));
@@ -760,7 +921,7 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("full_text_search", typeof(T).Name, () => this.FullTextSearchImpl(searchText, maxResults, filter, cancellationToken), r => r.Count);
 
-    Task<IReadOnlyList<FullTextResult<T>>> FullTextSearchImpl<T>(
+    async Task<IReadOnlyList<FullTextResult<T>>> FullTextSearchImpl<T>(
         string searchText,
         int maxResults,
         Expression<Func<T, bool>>? filter,
@@ -775,7 +936,7 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
             throw new ArgumentOutOfRangeException(nameof(maxResults), "maxResults must be > 0.");
 
         var typeInfo = this.FindTypeInfo<T>(null);
-        IEnumerable<T> items = this.LoadDocuments(this.ResolveTypeName<T>(), typeInfo);
+        IEnumerable<T> items = await this.LoadDocumentsAsync(this.ResolveTypeName<T>(), typeInfo).ConfigureAwait(false);
         if (filter != null)
         {
             var compiled = ExpressionInterpreter.Interpret(filter);
@@ -785,11 +946,13 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
         var docs = items
             .Select(d => (Document: d, Text: FullTextMappingFactory.ExtractText(mapping, d)))
             .ToList();
-        var results = InMemoryFullTextSearch.Rank(docs, searchText, maxResults);
-        return Task.FromResult(results);
+        return InMemoryFullTextSearch.Rank(docs, searchText, maxResults);
     }
 
-    internal int DeleteDocuments<T>(string typeName, Func<T, bool> predicate, JsonTypeInfo<T>? typeInfo) where T : class
+    internal Task<int> DeleteDocumentsAsync<T>(string typeName, Func<T, bool> predicate, JsonTypeInfo<T>? typeInfo) where T : class
+        => this.OnDbAsync(() => this.DeleteDocuments(typeName, predicate, typeInfo));
+
+    int DeleteDocuments<T>(string typeName, Func<T, bool> predicate, JsonTypeInfo<T>? typeInfo) where T : class
     {
         var collection = this.GetCollection<T>();
         var docs = collection.Find(LiteDB.Query.EQ("TypeName", typeName));
@@ -816,7 +979,17 @@ public partial class LiteDbDocumentStore : DocumentProviderBase, IDocumentStore,
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Value serialization uses reflection when type is unknown.")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Value serialization uses reflection when type is unknown.")]
-    internal int UpdateDocumentProperty<T>(
+    internal Task<int> UpdateDocumentPropertyAsync<T>(
+        string typeName,
+        Func<T, bool> predicate,
+        string jsonPath,
+        object? value,
+        JsonTypeInfo<T>? typeInfo) where T : class
+        => this.OnDbAsync(() => this.UpdateDocumentProperty(typeName, predicate, jsonPath, value, typeInfo));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Value serialization uses reflection when type is unknown.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Value serialization uses reflection when type is unknown.")]
+    int UpdateDocumentProperty<T>(
         string typeName,
         Func<T, bool> predicate,
         string jsonPath,

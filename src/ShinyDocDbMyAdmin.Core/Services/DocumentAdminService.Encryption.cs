@@ -54,7 +54,9 @@ public sealed partial class DocumentAdminService
         // Which paths are encrypted, and which keys to count, both come from the sampled schema: the
         // database cannot be asked "which fields hold envelopes" without reading every document.
         var schema = await this.InferSchema(profileId, table, typeName, ct: ct);
-        var encrypted = schema.Fields.Where(f => f.Encryption is not null).ToList();
+        // A key that is not a plain dotted path cannot be counted in SQL without splicing document content
+        // into the statement; it is left out of the inventory rather than escaped.
+        var encrypted = schema.Fields.Where(f => f.Encryption is not null && f.IsQueryable).ToList();
 
         if (encrypted.Count == 0)
             return new EncryptionInventory(typeName, schema.SampleSize, []);

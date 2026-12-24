@@ -105,6 +105,40 @@ public sealed class AiToolSurfaceTests : IAsyncLifetime
         return result?.ToString() ?? "";
     }
 
+    // ── Paths reach SQL only through the guard ─────────────────────────
+
+    [Theory]
+    [InlineData("filterPath", "name') IS NOT NULL OR ('1'='1")]
+    [InlineData("filterPath", "name'); DROP TABLE documents; --")]
+    [InlineData("sortPath", "name') DESC, (SELECT 1) --")]
+    [InlineData("sortPath", "name\\'")]
+    public async Task BrowseDocuments_RefusesAPathThatIsNotAPlainDottedPath(string argument, string path)
+    {
+        var browse = this.Function("browse_documents");
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Invoke(browse, new()
+        {
+            ["connectionId"] = this.profileId,
+            ["table"] = Table,
+            ["typeName"] = TypeName,
+            [argument] = path,
+            ["filterValue"] = "x"
+        }));
+
+        // And the table is still there, all three rows of it.
+        var result = await Invoke(browse, new()
+        {
+            ["connectionId"] = this.profileId,
+            ["table"] = Table,
+            ["typeName"] = TypeName,
+            ["filterPath"] = "courier",
+            ["filterOperator"] = "IsNotNull"
+        });
+        Assert.Contains("Downtown", result);
+        Assert.Contains("Uptown", result);
+        Assert.Contains("Harbour", result);
+    }
+
     // ── The guarantee ───────────────────────────────────────────────────
 
     [Fact]

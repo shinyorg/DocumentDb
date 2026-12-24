@@ -47,22 +47,32 @@ public static class SyncDocumentStoreExtensions
         services.AddSingleton<IDocumentInterceptor>(sp => sp.GetRequiredService<SyncWriteForwarder>());
         services.AddSingleton<IDocumentBulkInterceptor>(sp => sp.GetRequiredService<SyncWriteForwarder>());
 
-        // Inbound: decorate any app-supplied IDataSyncDelegate. AddDataSync registers the app delegate
-        // as IDataSyncDelegate; we replace that registration with our decorator wrapping the original.
-        var appDelegateDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(IDataSyncDelegate));
+        // Inbound: Shiny.Data.Sync calls EVERY registered IDataSyncDelegate (and takes the first OnConflict
+        // answer), so the app's delegate(s) must be taken out of the container and wrapped — leaving them in would
+        // run every event twice and let the app's OnConflict pre-empt the merge-patch resolver. Call this after
+        // AddDataSync; a delegate registered later is caught by the startup check below.
+        var appDelegates = services
+            .Where(d => d.ServiceType == typeof(IDataSyncDelegate) && !d.IsKeyedService)
+            .ToArray();
+
+        foreach (var descriptor in appDelegates)
+            services.Remove(descriptor);
+
         services.AddSingleton<IDataSyncDelegate>(sp =>
         {
-            IDataSyncDelegate? inner = null;
-            if (appDelegateDescriptor != null)
-                inner = (IDataSyncDelegate?)Instantiate(sp, appDelegateDescriptor);
+            var inner = appDelegates
+                .Select(descriptor => Instantiate(sp, descriptor))
+                .OfType<IDataSyncDelegate>()
+                .ToArray();
 
             return ActivatorUtilities.CreateInstance<DocumentStoreSyncDelegate>(
                 sp,
                 sp.GetRequiredService<IDocumentStore>(),
                 sp.GetRequiredService<SyncDocumentRegistry>(),
-                inner!
+                (IReadOnlyList<IDataSyncDelegate>)inner
             );
         });
+        services.AddHostedService<SyncDelegateRegistrationValidator>();
 
         // Startup: enforce the shared-serializer contract (Hard edge #5).
         services.AddHostedService<SyncSerializerValidator>();
@@ -93,37 +103,8 @@ public static class SyncDocumentStoreExtensions
             var opts = new SyncDocumentOptions<T>();
             configure?.Invoke(opts);
 
-            registry.Add(new SyncDocumentRegistration
-            {
-                DocumentType = typeof(T),
-                OutboundKinds = opts.OutboundKinds,
-                InboundMode = opts.InboundMode,
-                UseMergePatchConflicts = opts.UseMergePatchConflicts,
-                Queue = static (manager, verb, entity) => manager.Queue(verb, (T)entity),
-                BufferUpsert = static (uow, entity) => uow.Upsert((T)entity),
-                BufferUpdate = static (uow, entity) => uow.Update((T)entity),
-                BufferRemove = BuildBufferRemove<T>(),
-                BuildDeleteEntity = SyncDeleteEntityFactory.Create<T>(),
-                CreateProbe = static () =>
-                {
-                    try { return Activator.CreateInstance<T>(); }
-                    catch { return null; }
-                },
-                SerializeViaSync = static probe => Shiny.Json.Default.Serialize((T)probe),
-                SerializeViaStore = static (probe, options) => JsonSerializer.Serialize((T)probe, options)
-            });
+            registry.Add(SyncDocumentRegistration.Create(opts));
             return this;
-        }
-
-        static Action<IDocumentSession, object> BuildBufferRemove<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] T>() where T : class, ISyncEntity
-        {
-            var idGetter = SyncDeleteEntityFactory.CreateIdGetter<T>();
-            return (uow, entity) =>
-            {
-                var id = idGetter(entity);
-                if (id != null)
-                    uow.Remove<T>(id);
-            };
         }
     }
 }

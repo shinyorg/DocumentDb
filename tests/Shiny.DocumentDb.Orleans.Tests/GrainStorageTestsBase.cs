@@ -10,7 +10,7 @@ namespace Shiny.DocumentDb.Orleans.Tests;
 /// </summary>
 public abstract class GrainStorageTestsBase
 {
-    protected abstract DocumentDbGrainStorage CreateStorage();
+    protected abstract DocumentDbGrainStorage CreateStorage(bool deleteStateOnClear = true);
 
     static GrainId NewGrain() => GrainId.Create("counter", Guid.NewGuid().ToString("N"));
 
@@ -100,5 +100,69 @@ public abstract class GrainStorageTestsBase
         var read = new TestGrainState<CounterState>(new CounterState());
         await storage.ReadStateAsync("state", id, read);
         Assert.False(read.RecordExists);
+    }
+
+    [Fact]
+    public async Task Clear_With_Stale_Etag_Throws_And_Keeps_The_Newer_State()
+    {
+        var storage = this.CreateStorage();
+        var id = NewGrain();
+
+        var first = new TestGrainState<CounterState>(new CounterState { Count = 1 });
+        await storage.WriteStateAsync("state", id, first); // ETag "1"
+
+        var stale = new TestGrainState<CounterState>(new CounterState()) { ETag = "1", RecordExists = true };
+
+        first.State.Count = 2;
+        await storage.WriteStateAsync("state", id, first); // ETag "2"
+
+        await Assert.ThrowsAsync<InconsistentStateException>(
+            async () => await storage.ClearStateAsync("state", id, stale));
+
+        var read = new TestGrainState<CounterState>(new CounterState());
+        await storage.ReadStateAsync("state", id, read);
+        Assert.True(read.RecordExists);
+        Assert.Equal(2, read.State.Count);
+    }
+
+    [Fact]
+    public async Task Tombstone_Clear_Then_Read_Yields_Default_State_And_Keeps_Etag()
+    {
+        var storage = this.CreateStorage(deleteStateOnClear: false);
+        var id = NewGrain();
+
+        var state = new TestGrainState<CounterState>(new CounterState { Count = 7, Name = "x" });
+        await storage.WriteStateAsync("state", id, state);
+        await storage.ClearStateAsync("state", id, state);
+        Assert.False(state.RecordExists);
+        Assert.Equal("2", state.ETag);
+
+        var read = new TestGrainState<CounterState>(new CounterState());
+        await storage.ReadStateAsync("state", id, read);
+        Assert.False(read.RecordExists);
+        Assert.NotNull(read.State);
+        Assert.Equal(0, read.State.Count);
+        Assert.Equal("2", read.ETag);
+
+        // The next write CASes against the tombstone's version.
+        read.State.Count = 3;
+        await storage.WriteStateAsync("state", id, read);
+        Assert.Equal("3", read.ETag);
+        Assert.True(read.RecordExists);
+    }
+
+    [Fact]
+    public async Task Tombstone_Clear_With_Stale_Etag_Throws_InconsistentState()
+    {
+        var storage = this.CreateStorage(deleteStateOnClear: false);
+        var id = NewGrain();
+
+        var state = new TestGrainState<CounterState>(new CounterState { Count = 1 });
+        await storage.WriteStateAsync("state", id, state);
+
+        // A second activation that never saw the row tries to tombstone it with no ETag: the insert collides.
+        var fresh = new TestGrainState<CounterState>(new CounterState());
+        await Assert.ThrowsAsync<InconsistentStateException>(
+            async () => await storage.ClearStateAsync("state", id, fresh));
     }
 }

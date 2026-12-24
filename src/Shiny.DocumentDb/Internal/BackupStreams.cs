@@ -39,14 +39,15 @@ public static class BackupStreams
                     list.Add(new RawBlob(b.Key, Convert.FromBase64String(b.Data), b.Length, b.ContentType, b.FileName, b.Hash, b.CreatedAt, b.UpdatedAt));
                 blobs = list;
             }
-            yield return new RawDocument(id, record.DocType, data, record.CreatedAt, record.UpdatedAt, blobs);
+            yield return new RawDocument(id, record.DocType, data, record.CreatedAt, record.UpdatedAt, blobs, record.TenantId);
         }
     }
 
     /// <summary>
     /// Writes one record to an open backup array, emitting the body verbatim. When
     /// <paramref name="createdAt"/> / <paramref name="updatedAt"/> are supplied they are written as
-    /// round-trippable ISO-8601 (the v2 envelope); omitted entirely when null so a v1 reader is unaffected.
+    /// round-trippable ISO-8601 (the v2 envelope); omitted entirely when null so a v1 reader is unaffected. The same
+    /// goes for <paramref name="tenantId"/>, written only for a row of a multi-tenant store.
     /// </summary>
     public static void WriteRecord(
         Utf8JsonWriter writer,
@@ -55,11 +56,14 @@ public static class BackupStreams
         string rawDataJson,
         DateTimeOffset? createdAt = null,
         DateTimeOffset? updatedAt = null,
-        IReadOnlyList<RawBlob>? blobs = null)
+        IReadOnlyList<RawBlob>? blobs = null,
+        string? tenantId = null)
     {
         writer.WriteStartObject();
         writer.WriteString("id", id);
         writer.WriteString("docType", docType);
+        if (tenantId != null)
+            writer.WriteString("tenantId", tenantId);
         writer.WritePropertyName("data");
         writer.WriteRawValue(rawDataJson);
         if (createdAt.HasValue)

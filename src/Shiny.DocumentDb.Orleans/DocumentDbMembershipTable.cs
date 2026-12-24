@@ -80,7 +80,7 @@ public sealed class DocumentDbMembershipTable : IMembershipTable
             // Both document types share the table, discriminated by TypeName.
             dso.ConfigureDocument<MembershipDocument>(cfg => cfg.MapVersionProperty(x => x.Version));
             dso.ConfigureDocument<MembershipVersionDocument>(cfg => cfg.MapVersionProperty(x => x.Version));
-        });
+        }, "membership table", typeof(MembershipDocument), typeof(MembershipVersionDocument));
     }
 
     string VersionId => $"{this.clusterId}|__version";

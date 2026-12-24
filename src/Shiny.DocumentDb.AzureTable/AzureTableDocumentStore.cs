@@ -208,7 +208,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
 
     TableEntity CreateEntity(Type docType, string partitionKey, string id, string json, string createdAt, string updatedAt)
     {
-        var entity = new TableEntity(partitionKey, id)
+        var entity = new TableEntity(partitionKey, AzureTableKey.Encode(id))
         {
             ["Data"] = json,
             [AzureTablePromoted.CreatedAtColumn] = createdAt,
@@ -328,7 +328,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         {
             if (this.UniqueIndexesFor(typeof(T)).Count == 0)
             {
-                foreach (var chunk in entities.Chunk(TransactionChunkSize))
+                foreach (var chunk in ChunkForTransaction(entities))
                 {
                     var actions = chunk.Select(e => new TableTransactionAction(TableTransactionActionType.Add, e));
                     await table.SubmitTransactionAsync(actions, cancellationToken).ConfigureAwait(false);
@@ -357,6 +357,43 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         return entities.Count;
     }
 
+    // An entity-group transaction holds at most 100 actions and a 4 MB payload. Bodies are capped at ~64 KB each, so
+    // 100 of them can exceed the payload limit: close a chunk on whichever bound it would cross first.
+    const long MaxTransactionPayloadBytes = 3_500_000;
+
+    static IEnumerable<List<TableEntity>> ChunkForTransaction(IReadOnlyList<TableEntity> entities)
+    {
+        var chunk = new List<TableEntity>();
+        long bytes = 0;
+        foreach (var entity in entities)
+        {
+            var size = EstimatePayloadBytes(entity);
+            if (chunk.Count > 0 && (chunk.Count >= TransactionChunkSize || bytes + size > MaxTransactionPayloadBytes))
+            {
+                yield return chunk;
+                chunk = new List<TableEntity>();
+                bytes = 0;
+            }
+            chunk.Add(entity);
+            bytes += size;
+        }
+        if (chunk.Count > 0)
+            yield return chunk;
+    }
+
+    // The wire size of an entity in a batch request: its properties as escaped JSON text (a quote or backslash costs
+    // two bytes, a control or non-ASCII character up to six as \uXXXX) plus a per-property and per-entity overhead.
+    static long EstimatePayloadBytes(TableEntity entity)
+        => 1024 + entity.Sum(kv => 64L + JsonTextBytes(kv.Key) + (kv.Value is string text ? JsonTextBytes(text) : 32));
+
+    static long JsonTextBytes(string text)
+    {
+        long bytes = 0;
+        foreach (var c in text)
+            bytes += c is '"' or '\\' ? 2 : c < ' ' || c > '~' ? 6 : 1;
+        return bytes;
+    }
+
     public Task Update<T>(T document, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
         => this.Tracker.Track("update", typeof(T).Name, () => this.UpdateImpl(document, jsonTypeInfo, cancellationToken));
 
@@ -372,7 +409,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
         var id = this.RequireDocumentId(write);
-        var existing = await this.GetEntityAsync(table, partitionKey, id, cancellationToken).ConfigureAwait(false);
+        var existing = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(id), cancellationToken).ConfigureAwait(false);
         if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
             throw new InvalidOperationException(
                 $"No document of type '{typeName}' with Id '{id}' was found to update.");
@@ -429,7 +466,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
                 $"Set the Id property on '{typeof(T).Name}' before calling Upsert.");
 
         var id = accessor.GetIdAsString(patch);
-        var existing = await this.GetEntityAsync(table, partitionKey, id, cancellationToken).ConfigureAwait(false);
+        var existing = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(id), cancellationToken).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
         var inserted = false;
         await this.SyncBlobsAsync<T>(id, typeName, this.PrepareBlobs(patch), prune: false, cancellationToken).ConfigureAwait(false);
@@ -465,7 +502,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
 
     async Task MergeUpsert<T>(TableClient table, string partitionKey, string typeName, string id, T patch, JsonTypeInfo<T>? typeInfo, VersionMapping? versionMapping, DateTimeOffset now, CancellationToken ct) where T : class
     {
-        var existing = await this.GetEntityAsync(table, partitionKey, id, ct).ConfigureAwait(false);
+        var existing = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(id), ct).ConfigureAwait(false);
         if (existing == null)
             throw new InvalidOperationException($"Upsert race could not be resolved for type '{typeName}' Id '{id}'.");
         await this.MergeUpsertExisting(table, partitionKey, typeName, id, patch, typeInfo, versionMapping, existing, now, ct).ConfigureAwait(false);
@@ -518,18 +555,13 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var partitionKey = this.options.ResolvePartitionKey(typeof(T), typeName);
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var existing = await this.GetEntityAsync(table, partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse((string)existing["Data"])!.AsObject();
-        Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-        var entity = this.CreateEntity(typeof(T), partitionKey, resolvedId, GuardBodySize(node.ToJsonString(), typeName, resolvedId), (string)existing[AzureTablePromoted.CreatedAtColumn], AzureTablePromoted.FormatTimestamp(DateTimeOffset.UtcNow));
-
         this.Log($"AzureTable SET PROPERTY {this.options.TableName} RK={resolvedId} Path={jsonPath}");
-        await this.ReplaceDocumentAsync(table, existing, entity, ETag.All, typeName, typeInfo, null, cancellationToken).ConfigureAwait(false);
-        this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
-        return true;
+        var updated = await this.MutateStoredAsync(table, typeName, partitionKey, resolvedId, null, this.PassesGlobalFilters,
+            node => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions),
+            typeInfo, cancellationToken).ConfigureAwait(false);
+        if (updated)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return updated;
     }
 
     public Task<bool> RemoveProperty<T>(object id, Expression<Func<T, object>> property, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -544,18 +576,53 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var partitionKey = this.options.ResolvePartitionKey(typeof(T), typeName);
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var existing = await this.GetEntityAsync(table, partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
-        if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
-            return false;
-
-        var node = JsonNode.Parse((string)existing["Data"])!.AsObject();
-        RemoveNestedProperty(node, jsonPath);
-        var entity = this.CreateEntity(typeof(T), partitionKey, resolvedId, GuardBodySize(node.ToJsonString(), typeName, resolvedId), (string)existing[AzureTablePromoted.CreatedAtColumn], AzureTablePromoted.FormatTimestamp(DateTimeOffset.UtcNow));
-
         this.Log($"AzureTable REMOVE PROPERTY {this.options.TableName} RK={resolvedId} Path={jsonPath}");
-        await this.ReplaceDocumentAsync(table, existing, entity, ETag.All, typeName, typeInfo, null, cancellationToken).ConfigureAwait(false);
-        this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
-        return true;
+        var updated = await this.MutateStoredAsync(table, typeName, partitionKey, resolvedId, null, this.PassesGlobalFilters,
+            node => RemoveNestedProperty(node, jsonPath),
+            typeInfo, cancellationToken).ConfigureAwait(false);
+        if (updated)
+            this.PublishChange<T>(DocumentChangeType.Updated, resolvedId, null);
+        return updated;
+    }
+
+    const int MaxMutateAttempts = 16;
+
+    /// <summary>
+    /// Read-modify-write of one stored body, guarded by the ETag of the row that was read: a write landing in
+    /// between fails the replace with 412 and the mutation is re-applied to a fresh read instead of overwriting it.
+    /// <paramref name="first"/> is an already-read row to start from (or null to read). Returns false when the row
+    /// is absent or <paramref name="eligible"/> rejects it.
+    /// </summary>
+    async Task<bool> MutateStoredAsync<T>(TableClient table, string typeName, string partitionKey, string id, TableEntity? first,
+        Func<T, bool> eligible, Action<JsonObject> mutate, JsonTypeInfo<T>? typeInfo, CancellationToken ct) where T : class
+    {
+        var existing = first;
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            existing ??= await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(id), ct).ConfigureAwait(false);
+            var current = existing == null ? null : this.Materialize(existing, typeInfo);
+            if (current == null || !eligible(current))
+                return false;
+
+            var node = JsonNode.Parse((string)existing!["Data"])!.AsObject();
+            mutate(node);
+            var entity = this.CreateEntity(typeof(T), partitionKey, id, GuardBodySize(node.ToJsonString(), typeName, id),
+                (string)existing[AzureTablePromoted.CreatedAtColumn], AzureTablePromoted.FormatTimestamp(DateTimeOffset.UtcNow));
+            try
+            {
+                await this.ReplaceDocumentAsync(table, existing, entity, existing.ETag, typeName, typeInfo, null, ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (RequestFailedException ex) when (ex.Status is 412 or 404)
+            {
+                if (attempt >= MaxMutateAttempts)
+                    throw new ConcurrencyException(typeName, id, 0);
+                existing = null;
+                // A randomized pause so writers that collided don't collide again in lockstep.
+                await Task.Delay(Random.Shared.Next(1, 10 * Math.Min(attempt, 8)), ct).ConfigureAwait(false);
+            }
+        }
     }
 
     public Task<T?> Get<T>(object id, JsonTypeInfo<T>? jsonTypeInfo = null, CancellationToken cancellationToken = default) where T : class
@@ -570,7 +637,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
         this.Log($"AzureTable GET {this.options.TableName} PK={partitionKey} RK={resolvedId}");
-        var existing = await this.GetEntityAsync(table, partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
+        var existing = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(resolvedId), cancellationToken).ConfigureAwait(false);
         if (existing == null)
             return null;
 
@@ -591,7 +658,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var partitionKey = this.options.ResolvePartitionKey(typeof(T), typeName);
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var existing = await this.GetEntityAsync(table, partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
+        var existing = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(resolvedId), cancellationToken).ConfigureAwait(false);
         if (existing == null || !this.PassesFiltersForStored<T>(existing, typeInfo))
             return null;
 
@@ -628,7 +695,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var partitionKey = this.ResolvePartitionKey<T>();
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
-        var userFilter = this.RewriteColumns<T>(BindParameters(whereClause, parameters));
+        var userFilter = this.RewriteFilter<T>(whereClause, parameters);
         var filter = $"PartitionKey eq {AzureTablePromoted.Literal(partitionKey)} and ({userFilter})";
         this.Log($"AzureTable QUERY {this.options.TableName} filter={filter}");
 
@@ -643,25 +710,25 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         }
     }
 
-    // Rewrites bare promoted-property names in a user OData filter to their native idx_ column names.
-    string RewriteColumns<T>(string filter) where T : class
+    // Rewrites bare promoted-property names in a user OData filter to their native idx_ column names and substitutes
+    // @name parameters with literals — in one pass, so a bound literal is never rescanned (a value that happens to
+    // spell a property name stays a value) and @id never eats the front of @idx.
+    string RewriteFilter<T>(string filter, object? parameters) where T : class
     {
+        var identifiers = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var m in this.ResolveIndexed(typeof(T)))
         {
             var clrLeaf = m.ClrPath.Contains('.') ? m.ClrPath[(m.ClrPath.LastIndexOf('.') + 1)..] : m.ClrPath;
-            filter = System.Text.RegularExpressions.Regex.Replace(
-                filter, $@"\b{System.Text.RegularExpressions.Regex.Escape(clrLeaf)}\b", m.ColumnName);
+            identifiers[clrLeaf] = m.ColumnName;
         }
-        return filter;
-    }
 
-    static string BindParameters(string filter, object? parameters)
-    {
-        if (parameters == null)
-            return filter;
-        foreach (var (key, value) in EnumerateParameters(parameters))
-            filter = filter.Replace("@" + key, AzureTablePromoted.Literal(value));
-        return filter;
+        var literals = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (parameters != null)
+        {
+            foreach (var (key, value) in EnumerateParameters(parameters))
+                literals[key] = AzureTablePromoted.Literal(value);
+        }
+        return QueryTextRewriter.Rewrite(filter, identifiers, literals, '\'', '\0');
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2075",
@@ -730,7 +797,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         TableEntity? existing = null;
         if (hasUniques || this.options.ResolveQueryFilters(typeof(T)).Count > 0)
         {
-            existing = await this.GetEntityAsync(table, partitionKey, resolvedId, cancellationToken).ConfigureAwait(false);
+            existing = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(resolvedId), cancellationToken).ConfigureAwait(false);
             if (existing == null || !this.PassesFiltersForStored<T>(existing, null))
                 return false;
         }
@@ -746,7 +813,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
             Response response;
             try
             {
-                response = await table.DeleteEntityAsync(partitionKey, resolvedId, ETag.All, cancellationToken).ConfigureAwait(false);
+                response = await table.DeleteEntityAsync(partitionKey, AzureTableKey.Encode(resolvedId), ETag.All, cancellationToken).ConfigureAwait(false);
             }
             catch (RequestFailedException ex) when (ex.Status == 404)
             {
@@ -790,6 +857,8 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         }
 
         var count = await this.DeleteDocumentsAsync(table, partitionKey, typeName, documents, typeInfo, cancellationToken).ConfigureAwait(false);
+        foreach (var document in documents)
+            await this.DeleteBlobsAsync<T>(AzureTableKey.Decode(document.RowKey), typeName, cancellationToken).ConfigureAwait(false);
         await this.RunAfterBulkAsync(bulkCtx, count, cancellationToken).ConfigureAwait(false);
         if (count > 0)
             this.PublishChange<T>(DocumentChangeType.Cleared, "", null);
@@ -840,16 +909,43 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         var partitionKey = this.options.ResolvePartitionKey(typeof(T), typeName);
         var table = await this.GetTableAsync(cancellationToken).ConfigureAwait(false);
 
+        if (!this.IsBatchRemoveFastEligible<T>())
+        {
+            // Filters, interceptors and blob sidecars all live in the single-document Remove.
+            var removed = 0;
+            foreach (var id in ids)
+            {
+                if (await this.Remove<T>(id, cancellationToken).ConfigureAwait(false))
+                    removed++;
+            }
+            return removed;
+        }
+
         // Only delete ids that exist (BatchRemove ignores missing ids and returns the actual delete count).
         var existing = new List<TableEntity>();
+        var resolvedIds = new List<string>();
         foreach (var id in ids)
         {
-            var entity = await this.GetEntityAsync(table, partitionKey, accessor.ResolveId(id), cancellationToken).ConfigureAwait(false);
+            var resolved = accessor.ResolveId(id);
+            var entity = await this.GetEntityAsync(table, partitionKey, AzureTableKey.Encode(resolved), cancellationToken).ConfigureAwait(false);
             if (entity != null)
+            {
                 existing.Add(entity);
+                resolvedIds.Add(resolved);
+            }
         }
-        return await this.DeleteDocumentsAsync(table, partitionKey, typeName, existing, this.FindTypeInfo<T>(null), cancellationToken).ConfigureAwait(false);
+        var count = await this.DeleteDocumentsAsync(table, partitionKey, typeName, existing, this.FindTypeInfo<T>(null), cancellationToken).ConfigureAwait(false);
+        foreach (var resolved in resolvedIds)
+            this.PublishChange<T>(DocumentChangeType.Removed, resolved, null);
+        return count;
     }
+
+    // The native batch delete is only equivalent to Remove for a plain type: no global query filters to honour, no
+    // per-document interceptor to run (or a suppression scope silencing them), and no blob sidecar to cascade.
+    bool IsBatchRemoveFastEligible<T>() where T : class
+        => this.options.ResolveQueryFilters(typeof(T)).Count == 0
+        && this.options.ResolveBlobMappings(typeof(T)).Count == 0
+        && (!this.HasPerDocInterceptors || DocumentOperationScope.Suppressed);
 
     /// <inheritdoc />
 
@@ -910,7 +1006,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
     {
         var byPath = this.ResolveIndexed(typeof(T)).ToDictionary(m => m.ClrPath, m => m);
         var clauses = AzureTablePromoted.ExtractClauses(predicates, byPath);
-        return AzureTablePromoted.ToODataFilter(clauses);
+        return AzureTablePromoted.ToODataFilter(clauses, this.jsonOptions);
     }
 
     internal async Task<int> DeleteWhereAsync<T>(Func<T, bool> predicate, JsonTypeInfo<T>? typeInfo, CancellationToken ct) where T : class
@@ -926,7 +1022,10 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
             if (doc != null && predicate(doc))
                 toDelete.Add(entity);
         }
-        return await this.DeleteDocumentsAsync(table, partitionKey, typeName, toDelete, typeInfo, ct).ConfigureAwait(false);
+        var count = await this.DeleteDocumentsAsync(table, partitionKey, typeName, toDelete, typeInfo, ct).ConfigureAwait(false);
+        foreach (var document in toDelete)
+            await this.DeleteBlobsAsync<T>(AzureTableKey.Decode(document.RowKey), typeName, ct).ConfigureAwait(false);
+        return count;
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Value serialization uses reflection when type is unknown.")]
@@ -945,15 +1044,17 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
                 matched.Add(entity);
         }
 
-        var now = AzureTablePromoted.FormatTimestamp(DateTimeOffset.UtcNow);
+        // Each replace is guarded by the ETag of the row as scanned; if it changed meanwhile it is re-read and the
+        // predicate re-checked, so a concurrent write is neither overwritten nor updated after it stopped matching.
+        var updated = 0;
         foreach (var entity in matched)
         {
-            var node = JsonNode.Parse((string)entity["Data"])!.AsObject();
-            Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions);
-            var updated = this.CreateEntity(typeof(T), partitionKey, entity.RowKey, GuardBodySize(node.ToJsonString(), typeName, entity.RowKey), (string)entity[AzureTablePromoted.CreatedAtColumn], now);
-            await this.ReplaceDocumentAsync(table, entity, updated, ETag.All, typeName, typeInfo, null, ct).ConfigureAwait(false);
+            if (await this.MutateStoredAsync(table, typeName, partitionKey, AzureTableKey.Decode(entity.RowKey), entity, predicate,
+                    node => Shiny.DocumentDb.Internal.JsonUpdateApplier.Apply(node, jsonPath, value, this.jsonOptions),
+                    typeInfo, ct).ConfigureAwait(false))
+                updated++;
         }
-        return matched.Count;
+        return updated;
     }
 
     internal AzureTableDocumentStoreOptions Options => this.options;
@@ -1061,7 +1162,7 @@ public partial class AzureTableDocumentStore : DocumentProviderBase, IDocumentSt
         protected override async Task DeleteTrackedAsync(string partitionKey, string id, CancellationToken ct)
         {
             var table = await inner.GetTableAsync(ct).ConfigureAwait(false);
-            await inner.DeleteOwnedAsync(table, partitionKey, id, ct).ConfigureAwait(false);
+            await inner.DeleteOwnedAsync(table, partitionKey, AzureTableKey.Encode(id), ct).ConfigureAwait(false);
         }
     }
 }

@@ -73,15 +73,30 @@ sealed class DocumentDbQueueCache : IQueueCache
     /// subscriber resumes — does not raise a miss, it hands back a cursor that yields nothing. The rewind
     /// would then silently deliver no history at all, which is worse than failing.
     /// <para>
-    /// So a resume always starts in storage. When storage has nothing past the token the history cursor hands
-    /// straight over to the live cache, so a consumer that is already up to date pays one bounded indexed read
-    /// and nothing else.
+    /// So a resume starts in storage unless the live cache provably covers it: when the cache holds messages
+    /// and its oldest one is at or before the first position the resume needs, every later message of the
+    /// queue is in memory and the table has nothing to add. Otherwise, when storage has nothing past the token
+    /// the history cursor hands straight over to the live cache, so a consumer that is already up to date pays
+    /// one bounded indexed read and nothing else.
+    /// </para>
+    /// <para>
+    /// A resume token means "after this position" on both paths. Orleans' <see cref="SimpleQueueCache"/>
+    /// positions a cursor <i>on</i> the token's own batch and delivers it, so the live cache is always asked
+    /// for the position after the token (<see cref="After"/>) — otherwise the batch at the seam would be
+    /// delivered twice.
     /// </para>
     /// </remarks>
     public IQueueCacheCursor GetCacheCursor(StreamId streamId, StreamSequenceToken token)
     {
         if (token == null)
             return this.live.GetCacheCursor(streamId, token);
+
+        if (this.live.Size > 0)
+        {
+            var cached = ((IQueueCache)this.live).TryGetCacheCursor(streamId, After(token.SequenceNumber));
+            if (cached.Kind == QueueCacheCursorResultKind.Success)
+                return cached.Cursor;
+        }
 
         this.logger.LogInformation(
             "Stream {StreamId} resuming from sequence {Sequence} on queue {QueueId}; replaying from storage",
@@ -97,6 +112,9 @@ sealed class DocumentDbQueueCache : IQueueCache
             this.live,
             this.logger);
     }
+
+    /// <summary>The first position strictly after <paramref name="sequenceNumber"/>.</summary>
+    internal static StreamSequenceToken After(long sequenceNumber) => new EventSequenceTokenV2(sequenceNumber + 1);
 }
 
 /// <summary>
@@ -220,7 +238,9 @@ sealed class DocumentDbHistoryCursor : IQueueCacheCursor
     {
         try
         {
-            this.handover = this.live.GetCacheCursor(this.streamId, new EventSequenceTokenV2(this.position));
+            // Rejoin AFTER the last replayed position: the live cache's cursor delivers the batch at the token
+            // it is given, and that batch was just replayed from storage.
+            this.handover = this.live.GetCacheCursor(this.streamId, DocumentDbQueueCache.After(this.position));
         }
         catch (QueueCacheMissException)
         {

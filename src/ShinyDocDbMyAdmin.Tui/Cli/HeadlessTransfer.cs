@@ -83,6 +83,22 @@ public static class HeadlessTransfer
             Console.WriteLine($"  {candidate.Name,-32} {candidate.Connection.Provider,-12} {note}");
         }
 
+        // A bundle this tool wrote never repeats an id, but a hand-edited one can - and the decisions are
+        // keyed by id, so which copy a decision applied to would be anybody's guess. Say so and stop.
+        var duplicates = preview.Candidates
+            .GroupBy(c => c.Connection.Id, StringComparer.Ordinal)
+            .Where(g => g.Count() > 1)
+            .Select(g => $"'{g.Key}' ({string.Join(", ", g.Select(c => c.Name))})")
+            .ToList();
+
+        if (duplicates.Count > 0)
+        {
+            Console.Error.WriteLine(
+                $"{path} lists the same connection id more than once: {string.Join("; ", duplicates)}. " +
+                "Give each connection its own id (or remove the copies) and import again. Nothing was imported.");
+            return 1;
+        }
+
         // Non-interactive default, matching the review screen's: add what is new, leave what exists
         // alone. Overwriting someone's working connection because a file mentioned the same name is
         // not a decision to take without being asked, and the UI is where that asking happens.

@@ -11,6 +11,9 @@ public class RedisDatabaseFixture : IDocumentStoreFixture, IAsyncLifetime
     RedisContainer container = null!;
     string connectionString = null!;
 
+    /// <summary>The container's connection string, for tests that talk to Redis directly.</summary>
+    public string ConnectionString => this.connectionString;
+
     RedisDocumentStoreOptions BaseOptions(string tableName) => new()
     {
         ConnectionString = this.connectionString,

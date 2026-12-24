@@ -12,7 +12,8 @@ using Microsoft.CodeAnalysis.Text;
 namespace Shiny.DocumentDb.Generators;
 
 /// <summary>
-/// Checks string-grammar filters at build time: a constant <c>Where("…")</c>, an interpolated <c>Where($"…")</c> and a
+/// Checks string-grammar filters at build time: a constant <c>Where("…")</c> (and the <c>First</c>/<c>FirstOrDefault</c>/
+/// <c>Single</c>/<c>SingleOrDefault</c> string shorthands), an interpolated <c>Where($"…")</c> and a
 /// string <c>CompiledFilter.Create&lt;T, …&gt;("…")</c>. It tokenizes the filter the way the runtime lexer does and
 /// reports unresolvable field paths (DDB010), syntax the lexer rejects (DDB011), unknown functions (DDB012) and
 /// compiled-filter placeholders past the filter's arity (DDB013). Fields resolve against the document type's public
@@ -31,6 +32,13 @@ public sealed class FilterStringAnalyzer : DiagnosticAnalyzer
     const string InterpolatedHandler = "Shiny.DocumentDb.FilterInterpolatedStringHandler";
     const string UnionInterface = "System.Runtime.CompilerServices.IUnion";
     const char Placeholder = '\0';
+
+    // The DocumentQueryExtensions methods whose second parameter is a string-grammar filter (Where, plus the
+    // First/Single shorthands that forward to it).
+    static readonly HashSet<string> FilterMethods = new(System.StringComparer.Ordinal)
+    {
+        "Where", "First", "FirstOrDefault", "Single", "SingleOrDefault"
+    };
 
     static readonly HashSet<string> Keywords = new(System.StringComparer.OrdinalIgnoreCase)
     {
@@ -67,9 +75,9 @@ public sealed class FilterStringAnalyzer : DiagnosticAnalyzer
         var method = invocation.TargetMethod;
         var container = method.ContainingType?.ToDisplayString();
 
-        if (container == QueryExtensions && method.Name == "Where" && method.TypeArguments.Length == 1)
+        if (container == QueryExtensions && FilterMethods.Contains(method.Name) && method.TypeArguments.Length == 1)
         {
-            var filterArg = invocation.Arguments.FirstOrDefault(a => a.Parameter?.Ordinal == 1);
+            var filterArg = invocation.Arguments.FirstOrDefault(a => a.Parameter?.Ordinal == 1 && IsFilterParameter(a.Parameter));
             if (filterArg != null)
                 Check(context, filterArg, method.TypeArguments[0], arity: null);
         }
@@ -79,6 +87,10 @@ public sealed class FilterStringAnalyzer : DiagnosticAnalyzer
             Check(context, invocation.Arguments[0], method.TypeArguments[0], arity: method.TypeArguments.Length - 1);
         }
     }
+
+    static bool IsFilterParameter(IParameterSymbol parameter)
+        => parameter.Type.SpecialType == SpecialType.System_String
+           || parameter.Type.ToDisplayString() == InterpolatedHandler;
 
     static void Check(OperationAnalysisContext context, IArgumentOperation argument, ITypeSymbol documentType, int? arity)
     {
@@ -220,8 +232,9 @@ public sealed class FilterStringAnalyzer : DiagnosticAnalyzer
             }
             else if (c == '{' && ReadIndex(filter, i, out var index, out var length))
             {
-                if (index >= arity && outOfRange == null)
-                    outOfRange = "{" + index + "}";
+                // index is null when the digits overflow an int — out of range for any arity.
+                if ((index == null || index >= arity) && outOfRange == null)
+                    outOfRange = filter.Substring(i, length);
                 sb.Append(Placeholder).Append('0').Append(Placeholder);
                 i += length - 1;
             }
@@ -233,16 +246,19 @@ public sealed class FilterStringAnalyzer : DiagnosticAnalyzer
         return sb.ToString();
     }
 
-    static bool ReadIndex(string s, int start, out int index, out int length)
+    static bool ReadIndex(string s, int start, out int? index, out int length)
     {
-        index = 0;
+        index = null;
         length = 0;
         var end = start + 1;
         while (end < s.Length && s[end] >= '0' && s[end] <= '9')
             end++;
         if (end == start + 1 || end >= s.Length || s[end] != '}')
             return false;
-        index = int.Parse(s.Substring(start + 1, end - start - 1), System.Globalization.CultureInfo.InvariantCulture);
+
+        // TryParse: "{99999999999}" must surface as DDB013, not an OverflowException that kills the analyzer (AD0001).
+        if (int.TryParse(s.Substring(start + 1, end - start - 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            index = parsed;
         length = end - start + 1;
         return true;
     }
@@ -305,12 +321,22 @@ public sealed class FilterStringAnalyzer : DiagnosticAnalyzer
             var match = t.GetMembers()
                 .OfType<IPropertySymbol>()
                 .Where(p => !p.IsStatic && !p.IsIndexer && p.DeclaredAccessibility == Accessibility.Public)
-                .FirstOrDefault(p => string.Equals(p.Name, name, System.StringComparison.OrdinalIgnoreCase) || JsonName(p, name));
+                .FirstOrDefault(p => string.Equals(p.Name, name, System.StringComparison.OrdinalIgnoreCase)
+                                     || JsonName(p, name)
+                                     || PolicyName(p.Name, name));
             if (match != null)
                 return match;
         }
         return null;
     }
+
+    // The runtime binder also matches the stored JSON name, which the store's JsonNamingPolicy may have rewritten
+    // (first_name, FIRST_NAME for FirstName). The policy is configured at run time and invisible here, so accept any
+    // name that only differs from the CLR name by case and word separators — no built-in policy produces anything
+    // else, and a warning analyzer must not flag a filter that will bind.
+    static bool PolicyName(string clrName, string name)
+        => (name.IndexOf('_') >= 0 || name.IndexOf('-') >= 0)
+           && string.Equals(clrName, name.Replace("_", "").Replace("-", ""), System.StringComparison.OrdinalIgnoreCase);
 
     static bool JsonName(IPropertySymbol property, string name)
         => property.GetAttributes().Any(a =>

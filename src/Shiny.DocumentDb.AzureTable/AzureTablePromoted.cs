@@ -17,8 +17,10 @@ internal sealed class IndexedMapping
     public required string ColumnName { get; init; }     // e.g. "idx_status"
 }
 
-/// <summary>A single translatable comparison over a promoted column (<c>column op value</c>).</summary>
-internal readonly record struct PromotedClause(string Column, string Op, object? Value);
+/// <summary>A single translatable comparison over a promoted column (<c>column op value</c>). <c>Floating</c> marks a
+/// comparison against a floating-point property, whose stored column type follows the value (an integral value is
+/// written as Int64, a fractional one as Double).</summary>
+internal readonly record struct PromotedClause(string Column, string Op, object? Value, bool Floating = false);
 
 internal static class AzureTablePromoted
 {
@@ -108,7 +110,9 @@ internal static class AzureTablePromoted
             return;
         }
 
-        if (body is BinaryExpression cmp && TryOp(cmp.NodeType, out var op))
+        // != is never pushed down: a document whose property is null has no promoted column at all, and an OData
+        // comparison against a missing property is false — so `ne` would drop documents the predicate keeps.
+        if (body is BinaryExpression cmp && cmp.NodeType != ExpressionType.NotEqual && TryOp(cmp.NodeType, out var op))
         {
             if (TryClause(cmp.Left, cmp.Right, op, param, byClrPath, out var c) ||
                 TryClause(cmp.Right, cmp.Left, Flip(op), param, byClrPath, out c))
@@ -130,6 +134,11 @@ internal static class AzureTablePromoted
         }
         if (!TryEval(valueSide, out var value) || value == null)
             return false;
+        // An enum comparison compiles to Convert(x.Prop, int) == 1, so the comparand arrives as the underlying
+        // number. Turn it back into the enum so it renders the way the property is stored (number or name).
+        var memberType = MemberType(memberSide);
+        if (memberType.IsEnum && value is not Enum)
+            value = Enum.ToObject(memberType, value);
         if (envelope != null)
         {
             // The envelope holds ISO text, so the comparand is rendered the same way.
@@ -137,7 +146,8 @@ internal static class AzureTablePromoted
                 return false;
             value = FormatTimestamp(instant);
         }
-        clause = new PromotedClause(column, op, value);
+        var floating = memberType == typeof(double) || memberType == typeof(float) || memberType == typeof(decimal);
+        clause = new PromotedClause(column, op, value, floating);
         return true;
     }
 
@@ -158,6 +168,13 @@ internal static class AzureTablePromoted
             nameof(DocumentMetadata.UpdatedAt) => UpdatedAtColumn,
             _ => null
         };
+    }
+
+    static Type MemberType(Expression e)
+    {
+        if (e is UnaryExpression { NodeType: ExpressionType.Convert } u)
+            e = u.Operand;
+        return Nullable.GetUnderlyingType(e.Type) ?? e.Type;
     }
 
     static string? MemberPath(Expression e, ParameterExpression param)
@@ -233,19 +250,66 @@ internal static class AzureTablePromoted
     };
 
     /// <summary>Renders an OData <c>$filter</c> fragment for the extracted clauses (null when none).</summary>
-    public static string? ToODataFilter(IReadOnlyList<PromotedClause> clauses)
+    public static string? ToODataFilter(IReadOnlyList<PromotedClause> clauses, JsonSerializerOptions jsonOptions)
     {
-        if (clauses.Count == 0)
-            return null;
-        var sb = new StringBuilder();
-        for (var i = 0; i < clauses.Count; i++)
-        {
-            if (i > 0) sb.Append(" and ");
-            sb.Append(clauses[i].Column).Append(' ').Append(clauses[i].Op).Append(' ').Append(Literal(clauses[i].Value));
-        }
-        return sb.ToString();
+        var fragments = clauses
+            .Select(c => ClauseFilter(c, jsonOptions))
+            .Where(f => f != null)
+            .ToList();
+        return fragments.Count == 0 ? null : string.Join(" and ", fragments);
     }
 
+    // A clause typed exactly like the column ReadValue wrote: the comparand goes through the same JSON formatting as
+    // the document body, then the same scalar typing (Int64, Double, Boolean or String). Azure Table never matches a
+    // comparison across types, so an Int32 literal against an Int64 column — or a datetime literal against the ISO
+    // string a date is stored as — would match nothing.
+    //
+    // A floating-point property is stored as Int64 when its value is integral and as Double otherwise, so no single
+    // typed literal reaches every row; such comparisons (and any fractional comparand) are left to the client-side
+    // predicate rather than pushed down.
+    static string? ClauseFilter(PromotedClause clause, JsonSerializerOptions jsonOptions)
+    {
+        var stored = StoredValue(clause.Value, jsonOptions);
+        // An enum stored by name compares alphabetically, not in declaration order: only its equality pushes down.
+        var nameOrdered = clause.Value is Enum && stored is string && clause.Op != "eq";
+        var pushable = !nameOrdered && (stored is string or bool || (stored is long && !clause.Floating));
+        return pushable ? $"{clause.Column} {clause.Op} {Literal(stored)}" : null;
+    }
+
+    // The CLR value ReadValue would have produced for the comparand had it been stored.
+    static object? StoredValue(object? value, JsonSerializerOptions jsonOptions)
+    {
+        if (value is string or bool or null)
+            return value;
+        var node = JsonUpdateApplier.ToNode(value, jsonOptions);
+        if (node is not JsonValue v)
+            return null;
+        if (v.GetValueKind() == JsonValueKind.Number)
+        {
+            if (long.TryParse(v.ToJsonString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var l))
+                return l;
+            return double.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : null;
+        }
+        return v.GetValueKind() switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.String => v.GetValue<string>(),
+            _ => null
+        };
+    }
+
+    static string DoubleLiteral(double d)
+    {
+        var text = d.ToString("R", CultureInfo.InvariantCulture);
+        return text.Contains('.') || text.Contains('E') ? text : text + ".0";
+    }
+
+    /// <summary>
+    /// An OData literal for a bound value. Integers are Int64 literals (<c>30L</c>) — every whole number is stored as
+    /// an Int64 column — and dates are <c>datetime'…'</c> literals for the built-in <c>Timestamp</c> column (a promoted
+    /// date is stored as ISO text: compare it with the ISO string instead).
+    /// </summary>
     public static string Literal(object? value) => value switch
     {
         null => "null",
@@ -254,6 +318,10 @@ internal static class AzureTablePromoted
         Guid g => "'" + g + "'",
         DateTime dt => "datetime'" + dt.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) + "'",
         DateTimeOffset dto => "datetime'" + dto.UtcDateTime.ToString("o", CultureInfo.InvariantCulture) + "'",
+        int or long or short or byte or sbyte or ushort or uint => Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture) + "L",
+        double d => DoubleLiteral(d),
+        float f => DoubleLiteral(f),
+        decimal m => DoubleLiteral((double)m),
         IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? "null"
     };

@@ -85,13 +85,33 @@ static class AggregateTranslator
         return methodCall.Method.Name switch
         {
             "Count" => "COUNT(*)",
-            "Max" => CoalesceZero(TranslateSqlAggregateArg("MAX", methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider)),
-            "Min" => CoalesceZero(TranslateSqlAggregateArg("MIN", methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider)),
-            "Sum" => CoalesceZero(TranslateSqlAggregateArg("SUM", methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider)),
-            "Avg" => CoalesceZero(TranslateSqlAggregateArg("AVG", methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider)),
+            "Max" => TranslateMinMax("MAX", methodCall, parameter, jsonOptions, sourceTypeInfo, provider),
+            "Min" => TranslateMinMax("MIN", methodCall, parameter, jsonOptions, sourceTypeInfo, provider),
+            "Sum" => CoalesceZero(TranslateSqlAggregateArg("SUM", methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider, typed: false)),
+            "Avg" => CoalesceZero(TranslateSqlAggregateArg("AVG", methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider, typed: false)),
             _ => throw new NotSupportedException($"Sql.{methodCall.Method.Name}() is not a recognized aggregate function.")
         };
     }
+
+    // MIN/MAX compare by the member's own type (a date or string orders as itself, not through a numeric cast) and an
+    // empty set yields NULL, as the grouped translator does. Only a non-nullable numeric result, which has no way to
+    // carry NULL back, keeps the 0 fallback.
+    static string TranslateMinMax(
+        string sqlFunc,
+        MethodCallExpression methodCall,
+        ParameterExpression parameter,
+        JsonSerializerOptions jsonOptions,
+        JsonTypeInfo sourceTypeInfo,
+        IDatabaseProvider provider)
+    {
+        var sql = TranslateSqlAggregateArg(sqlFunc, methodCall.Arguments[0], parameter, jsonOptions, sourceTypeInfo, provider, typed: true);
+        return IsNonNullableNumeric(methodCall.Method.ReturnType) ? CoalesceZero(sql) : sql;
+    }
+
+    static bool IsNonNullableNumeric(Type type)
+        => Type.GetTypeCode(type) is TypeCode.Byte or TypeCode.SByte or TypeCode.Int16 or TypeCode.UInt16 or TypeCode.Int32
+            or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal
+           && !type.IsEnum;
 
     static string TranslateSqlAggregateArg(
         string sqlFunc,
@@ -99,7 +119,8 @@ static class AggregateTranslator
         ParameterExpression parameter,
         JsonSerializerOptions jsonOptions,
         JsonTypeInfo sourceTypeInfo,
-        IDatabaseProvider provider)
+        IDatabaseProvider provider,
+        bool typed)
     {
         // Unwrap Convert (value-type boxing)
         if (argExpr is UnaryExpression { NodeType: ExpressionType.Convert } unary)
@@ -111,7 +132,9 @@ static class AggregateTranslator
                 $"Sql.{sqlFunc}() argument must be a simple member access from the source parameter.");
 
         var path = JsonPropertyNameResolver.BuildJsonPath(jsonOptions, sourceTypeInfo, chain);
-        var extract = provider.JsonExtractNumeric("Data", path);
+        var extract = typed
+            ? provider.JsonExtractTyped("Data", path, argExpr.Type)
+            : provider.JsonExtractNumeric("Data", path);
         return $"{sqlFunc}({extract})";
     }
 

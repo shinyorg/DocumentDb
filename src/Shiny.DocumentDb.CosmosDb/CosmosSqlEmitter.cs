@@ -7,8 +7,8 @@ namespace Shiny.DocumentDb.CosmosDb;
 /// <summary>
 /// Emits a Cosmos NoSQL <c>WHERE</c> fragment (plus bound parameters) from the shared <see cref="QueryNode"/>
 /// IR — the Cosmos counterpart to the relational <c>SqlPredicateEmitter</c>. Shares recognition
-/// (<see cref="ExpressionLowerer"/>) with every other backend; only the emission differs (dotted
-/// <c>c.data.*</c> paths, <c>CONTAINS</c>/<c>STARTSWITH</c>, <c>IS_DEFINED</c>, <c>EXISTS … IN</c>).
+/// (<see cref="ExpressionLowerer"/>) with every other backend; only the emission differs (bracket-notation
+/// <c>c.data["…"]</c> paths, <c>CONTAINS</c>/<c>STARTSWITH</c>, <c>IS_DEFINED</c>, <c>EXISTS … IN</c>).
 /// </summary>
 sealed class CosmosSqlEmitter
 {
@@ -31,7 +31,7 @@ sealed class CosmosSqlEmitter
     {
         LogicalNode l => $"({this.Predicate(l.Left)}{(l.Op == LogicalOp.And ? " AND " : " OR ")}{this.Predicate(l.Right)})",
         NotNode n => $"NOT ({this.Predicate(n.Operand)})",
-        CompareNode c => $"({this.Operand(c.Left, c.Right)} {CompareOpSql(c.Op)} {this.Operand(c.Right, c.Left)})",
+        CompareNode c => this.Compare(c),
         NullCheckRootNode nr => this.NullCheck(this.RootPath(nr.JsonPath), nr.IsNull),
         JsonKindNode jk => jk.Kind switch
         {
@@ -54,6 +54,14 @@ sealed class CosmosSqlEmitter
         _ => throw new NotSupportedException($"Predicate node '{node.GetType().Name}' is not supported in CosmosDB queries.")
     };
 
+    // An ordering comparison against null is false for every row in C# (a lifted int? > null is never true), so it
+    // matches nothing rather than relying on Cosmos's cross-type ordering of null.
+    string Compare(CompareNode c)
+        => c.Op is CompareOp.GreaterThan or CompareOp.GreaterThanOrEqual or CompareOp.LessThan or CompareOp.LessThanOrEqual
+           && (c.Left is ConstantNode { Value: null } || c.Right is ConstantNode { Value: null })
+            ? "(1 = 0)"
+            : $"({this.Operand(c.Left, c.Right)} {CompareOpSql(c.Op)} {this.Operand(c.Right, c.Left)})";
+
     string Spatial(SpatialPredicateNode node)
     {
         var path = this.RootPath(node.JsonPath);
@@ -73,7 +81,7 @@ sealed class CosmosSqlEmitter
         RootFieldNode f => this.RootPath(f.JsonPath),
         GuardedFieldNode g => this.RootPath(g.Field.JsonPath),
         EnvelopeFieldNode e => CosmosDbDocumentStore.EnvelopePath(e.Field),
-        ElementFieldNode f => $"{this.elementAlias}.{f.JsonPath}",
+        ElementFieldNode f => this.elementAlias + CosmosDbDocumentStore.BracketPath(f.JsonPath),
         ElementValueNode => this.elementAlias,
         ConstantNode c => this.AddParameter(c.Value),
         ArrayLengthNode a => $"ARRAY_LENGTH({this.RootPath(a.JsonPath)})",
@@ -86,7 +94,7 @@ sealed class CosmosSqlEmitter
         _ => throw new NotSupportedException($"Value node '{node.GetType().Name}' is not supported in CosmosDB queries.")
     };
 
-    string RootPath(string jsonPath) => $"c.data.{jsonPath}";
+    string RootPath(string jsonPath) => CosmosDbDocumentStore.DataPath(jsonPath);
 
     string NullCheck(string path, bool isNull)
         => isNull ? $"(NOT IS_DEFINED({path}) OR IS_NULL({path}))" : $"(IS_DEFINED({path}) AND NOT IS_NULL({path}))";
@@ -208,6 +216,9 @@ sealed class CosmosSqlEmitter
     static object? NormalizeValue(object? value) => value switch
     {
         Enum e => Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture),
+        // A char argument (Contains('%')) binds as the one-character string it stands for; CONTAINS / STARTSWITH /
+        // ENDSWITH take their argument as a bound parameter, so nothing in it is a wildcard.
+        char ch => ch.ToString(),
         _ => value
     };
 

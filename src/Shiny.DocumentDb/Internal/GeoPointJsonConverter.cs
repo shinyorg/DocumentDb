@@ -24,26 +24,34 @@ public sealed class GeoPointJsonConverter : JsonConverter<GeoPoint>
             if (reader.TokenType == JsonTokenType.EndObject)
                 return new GeoPoint(lat, lng);
 
-            if (reader.TokenType != JsonTokenType.PropertyName)
-                continue;
-
-            var propertyName = reader.GetString();
-            reader.Read();
-
-            if (string.Equals(propertyName, "coordinates", StringComparison.OrdinalIgnoreCase))
+            if (reader.TokenType == JsonTokenType.PropertyName)
             {
-                if (reader.TokenType != JsonTokenType.StartArray)
-                    throw new JsonException("Expected array for coordinates.");
+                var propertyName = reader.GetString();
+                reader.Read();
 
-                reader.Read();
-                lng = reader.GetDouble();
-                reader.Read();
-                lat = reader.GetDouble();
-                reader.Read(); // EndArray
+                if (string.Equals(propertyName, "coordinates", StringComparison.OrdinalIgnoreCase))
+                    (lng, lat) = ReadCoordinates(ref reader);
+                else
+                    reader.Skip(); // "type", "crs", "bbox", foreign members — skip whole values, nested or not
             }
         }
 
         throw new JsonException("Unexpected end of JSON for GeoPoint.");
+    }
+
+    // [longitude, latitude, (altitude...)] — extra positions (altitude, measure) are skipped.
+    static (double Longitude, double Latitude) ReadCoordinates(ref Utf8JsonReader reader)
+    {
+        if (reader.TokenType != JsonTokenType.StartArray)
+            throw new JsonException("Expected array for coordinates.");
+
+        reader.Read();
+        var lng = reader.GetDouble();
+        reader.Read();
+        var lat = reader.GetDouble();
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            reader.Skip();
+        return (lng, lat);
     }
 
     public override void Write(Utf8JsonWriter writer, GeoPoint value, JsonSerializerOptions options)

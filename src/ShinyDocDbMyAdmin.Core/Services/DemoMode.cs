@@ -33,6 +33,13 @@ public sealed class DemoMode
     /// <summary>File name of the sample inside the data directory.</summary>
     public const string DatabaseFileName = "demo.db";
 
+    /// <summary>
+    /// The connection string the sample is published under. <c>Mode=ReadOnly</c> makes SQLite itself
+    /// refuse writes, beneath the profile's read-only flag and the SQL console's guard - the sample is
+    /// built in WAL mode with no sidecar precisely so a read-only open accepts it.
+    /// </summary>
+    public static string ConnectionStringFor(string databasePath) => $"Data Source={databasePath};Mode=ReadOnly";
+
     public DemoMode(IConfiguration configuration, ILogger<DemoMode> logger)
     {
         this.IsEnabled = IsEnabledIn(configuration);

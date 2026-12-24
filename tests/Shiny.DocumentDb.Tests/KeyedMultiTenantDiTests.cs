@@ -63,4 +63,36 @@ public class KeyedMultiTenantDiTests
         await store.Insert(new User { Id = "u1", Name = "A1", Age = 1 });
         Assert.Equal(1, await store.Count<User>());
     }
+
+    [Fact]
+    public async Task SharedTable_MultiTenant_RegistersSessionFactoryAndOptions()
+    {
+        // Regression: AddDocumentStore(configure, multiTenant: true) registered neither IDocumentSessionFactory
+        // nor the DocumentStoreOptions singleton, unlike the single-tenant overload.
+        var resolver = new MutableTenantResolver { Tenant = "A" };
+        var services = new ServiceCollection();
+        services.AddSingleton<ITenantResolver>(resolver);
+        services.AddDocumentStore(o =>
+        {
+            o.DatabaseProvider = new SqliteDatabaseProvider("Data Source=:memory:");
+            o.TableName = $"t{Guid.NewGuid():N}";
+        }, multiTenant: true);
+
+        using var sp = services.BuildServiceProvider();
+        var options = sp.GetRequiredService<DocumentStoreOptions>();
+        Assert.NotNull(options.TenantIdAccessor);
+        Assert.Equal("A", options.TenantIdAccessor!());
+
+        var factory = sp.GetRequiredService<IDocumentSessionFactory>();
+        await using (var session = factory.OpenSession())
+        {
+            session.Add(new User { Id = "u1", Name = "A1", Age = 1 });
+            await session.SaveChanges();
+        }
+
+        var store = sp.GetRequiredService<IDocumentStore>();
+        Assert.NotNull(await store.Get<User>("u1"));
+        resolver.Tenant = "B";
+        Assert.Null(await store.Get<User>("u1"));
+    }
 }

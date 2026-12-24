@@ -62,14 +62,7 @@ public partial class DocumentStore
 
         return this.ExecuteAsync(tableName, async session =>
         {
-            string? additionalWhere = null;
-            Dictionary<string, object?>? filterParams = null;
-            if (filter != null)
-            {
-                var translated = JsonExpressionVisitor.Translate(filter, typeInfo!, this.provider, spatialPaths: this.options.Mappings.SpatialJsonPathsFor(typeof(T)));
-                additionalWhere = translated.WhereClause;
-                filterParams = translated.Parameters;
-            }
+            var (additionalWhere, filterParams) = this.TranslateSearchFilter(filter, typeInfo);
 
             var sql = this.provider.BuildSpatialBoundingBoxQuerySql(tableName, additionalWhere)!;
             await using var cmd = session.CreateCommand();

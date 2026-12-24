@@ -102,10 +102,11 @@ public static class ODataDocumentQuery
         IReadOnlyList<JsonNode> value;
         if (!string.IsNullOrWhiteSpace(model.Select))
         {
-            var projected = await query.Project(model.Select!, info).ToList(ct).ConfigureAwait(false);
+            var selection = SelectPlan.Build(model.Select!, info);
+            var projected = await query.Project(selection.Fields, info).ToList(ct).ConfigureAwait(false);
             var list = new List<JsonNode>(projected.Count);
             foreach (var obj in projected)
-                list.Add(obj);
+                list.Add(selection.Reshape(obj));
             value = list;
         }
         else if (query.SupportsRawJson)
@@ -138,4 +139,88 @@ public static class ODataDocumentQuery
 
     // OData paths use '/'; the fluent string overloads use '.'.
     static string NormalizePath(string path) => path.Replace('/', '.');
+
+    /// <summary>
+    /// <c>$select</c> with nested paths (<c>Address/City</c>). The projection engine keys every field by its leaf
+    /// name, which would flatten — and collide — nested selections, so each nested path is projected under a
+    /// private alias and then put back where OData says it lives: <c>{ "Address": { "City": … } }</c>.
+    /// </summary>
+    sealed class SelectPlan
+    {
+        const string AliasPrefix = "__odata_select_";
+
+        readonly List<(string Alias, string[] JsonPath)> nested = [];
+
+        public string Fields { get; private set; } = "";
+
+        public static SelectPlan Build(string select, JsonTypeInfo typeInfo)
+        {
+            var plan = new SelectPlan();
+            var fields = new List<string>();
+            var paths = select.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            for (var i = 0; i < paths.Length; i++)
+            {
+                var segments = paths[i].Split('/', '.', StringSplitOptions.TrimEntries);
+                if (segments.Length == 1)
+                {
+                    fields.Add(segments[0]);
+                }
+                else
+                {
+                    var alias = AliasPrefix + i;
+                    fields.Add($"{string.Join('.', segments)} as {alias}");
+                    plan.nested.Add((alias, JsonPath(segments, typeInfo)));
+                }
+            }
+
+            plan.Fields = string.Join(",", fields);
+            return plan;
+        }
+
+        public JsonNode Reshape(JsonObject row)
+        {
+            foreach (var (alias, path) in this.nested)
+            {
+                row.Remove(alias, out var leaf);
+                var parent = row;
+                foreach (var segment in path[..^1])
+                    parent = Child(parent, segment);
+                parent[path[^1]] = leaf;
+            }
+            return row;
+        }
+
+        static JsonObject Child(JsonObject parent, string name)
+        {
+            if (parent[name] is JsonObject existing)
+                return existing;
+
+            var created = new JsonObject();
+            parent[name] = created;
+            return created;
+        }
+
+        // The output keys are the stored JSON names (naming policy, [JsonPropertyName]) — the same shape a whole
+        // entity read returns — resolved by walking the source-generated metadata.
+        static string[] JsonPath(string[] segments, JsonTypeInfo typeInfo)
+        {
+            var result = new string[segments.Length];
+            var current = typeInfo;
+            for (var i = 0; i < segments.Length; i++)
+            {
+                var property = current.Properties.FirstOrDefault(p => Matches(p, segments[i]))
+                    ?? throw new ArgumentException(
+                        $"Invalid $select: property '{segments[i]}' not found on type '{current.Type.Name}'.");
+                result[i] = property.Name;
+                if (i < segments.Length - 1)
+                    current = typeInfo.Options.GetTypeInfo(property.PropertyType);
+            }
+            return result;
+        }
+
+        static bool Matches(JsonPropertyInfo property, string name)
+            => property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+               || (property.AttributeProvider is System.Reflection.PropertyInfo pi && pi.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
 }

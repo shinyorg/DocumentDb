@@ -57,7 +57,7 @@ public sealed class ConfigurationParityTests : IDisposable
         var providedAi = new ProvidedAiSettings(configuration, NullLogger<ProvidedAiSettings>.Instance);
         var profiles = new ProfileStore(paths, protector, provided, providedAi, demo);
 
-        return (profiles, new ConnectionTransferService(profiles, demo, NullLogger<ConnectionTransferService>.Instance));
+        return (profiles, new ConnectionTransferService(profiles, new ConnectionManager(profiles, NullLogger<ConnectionManager>.Instance), demo, NullLogger<ConnectionTransferService>.Instance));
     }
 
     /// <summary>The terminal front end's, built the way it actually builds them.</summary>

@@ -17,7 +17,7 @@ public partial class AzureTableDocumentStore : IBlobDocumentStore
 
     IReadOnlyList<BlobMapping> BlobMappings<T>() => this.options.ResolveBlobMappings(typeof(T));
 
-    static string BlobPartition(string typeName, string id) => $"{typeName}:{id}";
+    static string BlobPartition(string typeName, string id) => $"{typeName}:{AzureTableKey.Encode(id)}";
 
     async Task<TableClient> GetBlobTableAsync(CancellationToken ct)
     {
@@ -199,11 +199,11 @@ public partial class AzureTableDocumentStore : IBlobDocumentStore
         var removed = 0;
         foreach (var partition in partitions)
         {
-            var docId = partition[prefix.Length..];
+            var docId = AzureTableKey.Decode(partition[prefix.Length..]);
             var exists = false;
             try
             {
-                await this.table.GetEntityAsync<TableEntity>(typeName, docId, cancellationToken: cancellationToken).ConfigureAwait(false);
+                await this.table.GetEntityAsync<TableEntity>(typeName, AzureTableKey.Encode(docId), cancellationToken: cancellationToken).ConfigureAwait(false);
                 exists = true;
             }
             catch (RequestFailedException ex) when (ex.Status == 404) { }

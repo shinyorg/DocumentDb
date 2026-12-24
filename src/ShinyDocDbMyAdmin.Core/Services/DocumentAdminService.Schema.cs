@@ -100,7 +100,7 @@ public sealed partial class DocumentAdminService
         => [.. schema.Fields
             .Where(f => !f.Types.Contains("object") && !f.Types.Contains("array"))
             .Where(f => !f.Path.Equals("id", StringComparison.OrdinalIgnoreCase))
-            .Where(f => !f.IsEncrypted)
+            .Where(f => !f.IsEncrypted && f.IsQueryable)
             .OrderByDescending(f => f.Occurrences)
             .Take(max)
             .Select(f => f.Path)];
@@ -109,13 +109,14 @@ public sealed partial class DocumentAdminService
     /// <remarks>
     /// Encrypted paths are excluded outright. A <c>LIKE</c> over ciphertext is guaranteed noise, and a
     /// quick search that silently matches nothing reads as "there is no such document" rather than as
-    /// "this field cannot be searched".
+    /// "this field cannot be searched". Keys that are not plain dotted paths (<see cref="InferredField.IsQueryable"/>)
+    /// are excluded too: they come straight from document content and would otherwise reach SQL.
     /// </remarks>
     public static IReadOnlyList<string> SearchableColumns(InferredSchema schema, int max = 8)
         => [
             "Id",
             .. schema.Fields
-                .Where(f => f.Types.Contains("string") && !f.IsEncrypted)
+                .Where(f => f.Types.Contains("string") && !f.IsEncrypted && f.IsQueryable)
                 .OrderByDescending(f => f.Occurrences)
                 .Take(max)
                 .Select(f => f.Path)

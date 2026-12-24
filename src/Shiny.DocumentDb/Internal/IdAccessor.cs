@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Reflection;
 using System.Text.Json.Serialization.Metadata;
 
@@ -28,8 +29,8 @@ public sealed class IdAccessor<T> where T : class
         return Kind switch
         {
             IdKind.Guid => ((Guid)raw!).ToString("N"),
-            IdKind.Int => ((int)raw!).ToString(),
-            IdKind.Long => ((long)raw!).ToString(),
+            IdKind.Int => ((int)raw!).ToString(CultureInfo.InvariantCulture),
+            IdKind.Long => ((long)raw!).ToString(CultureInfo.InvariantCulture),
             IdKind.String => (string)raw!,
             IdKind.Custom => converter!.ToStorageString(raw!),
             _ => throw new InvalidOperationException($"Unsupported Id kind: {Kind}")
@@ -50,8 +51,8 @@ public sealed class IdAccessor<T> where T : class
         return (Kind, id) switch
         {
             (IdKind.Guid, Guid g) => g.ToString("N"),
-            (IdKind.Int, int i) => i.ToString(),
-            (IdKind.Long, long l) => l.ToString(),
+            (IdKind.Int, int i) => i.ToString(CultureInfo.InvariantCulture),
+            (IdKind.Long, long l) => l.ToString(CultureInfo.InvariantCulture),
             (IdKind.String, string s) => s,
             _ when id is not Guid and not int and not long and not string =>
                 throw new ArgumentException(
@@ -68,8 +69,8 @@ public sealed class IdAccessor<T> where T : class
         object value = Kind switch
         {
             IdKind.Guid => Guid.Parse(id),
-            IdKind.Int => int.Parse(id),
-            IdKind.Long => long.Parse(id),
+            IdKind.Int => int.Parse(id, CultureInfo.InvariantCulture),
+            IdKind.Long => long.Parse(id, CultureInfo.InvariantCulture),
             IdKind.String => id,
             IdKind.Custom => converter!.FromStorageString(id),
             _ => throw new InvalidOperationException($"Unsupported Id kind: {Kind}")

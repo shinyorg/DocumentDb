@@ -44,9 +44,9 @@ public class DocumentContextGeneratorTests
 
         // ConfigureModel lowering — the v13 ConfigureDocument block, one per declared type
         Assert.Contains("ConfigureModel", generated);
-        Assert.Contains("options.ConfigureDocument<global::Sample.Product>(cfg =>", generated);
+        Assert.Contains("ConfigureDocumentExtensions.ConfigureDocument<global::Sample.Product>(options, cfg =>", generated);
         Assert.Contains("cfg.Table = \"products\";", generated);
-        Assert.Contains("options.ConfigureDocument<global::Sample.User>(cfg =>", generated);
+        Assert.Contains("ConfigureDocumentExtensions.ConfigureDocument<global::Sample.User>(options, cfg =>", generated);
         Assert.Contains("cfg.MapIdProperty(\"Id\");", generated);
 
         // ...and the context's own model hook, so a context configures its types in one place
@@ -372,5 +372,159 @@ public class DocumentContextGeneratorTests
             """;
         var (_, diagnostics, _) = GeneratorHarness.Run(src);
         Assert.Contains(diagnostics, d => d.Id == "DDB005" && d.GetMessage().Contains("member-level"));
+    }
+
+    [Fact]
+    public void Generated_mode_supports_modern_primitives_and_json_dom_types()
+    {
+        // Each of these used to be walked as a plain object (→ an empty {} on disk) or rejected outright.
+        const string src = """
+            using Shiny.DocumentDb;
+            namespace Sample;
+
+            public class Doc
+            {
+                public string Id { get; set; } = "";
+                public System.DateOnly Day { get; set; }
+                public System.TimeOnly At { get; set; }
+                public System.DateOnly? MaybeDay { get; set; }
+                public System.Int128 Big { get; set; }
+                public System.UInt128 BigU { get; set; }
+                public System.Half Small { get; set; }
+                public System.Text.Json.JsonElement Raw { get; set; }
+                public System.Text.Json.Nodes.JsonNode? Node { get; set; }
+                public System.Text.Json.Nodes.JsonObject? Bag { get; set; }
+                public object? Anything { get; set; }
+            }
+
+            [Document(typeof(Doc), Serialization = DocumentSerialization.Generated)]
+            public partial class GenContext : DocumentContext { }
+            """;
+
+        var (generated, diagnostics, output) = GeneratorHarness.Run(src);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(GeneratorHarness.OutputErrors(output));
+        Assert.Contains("JsonMetadataServices.DateOnlyConverter", generated);
+        Assert.Contains("JsonMetadataServices.TimeOnlyConverter", generated);
+        Assert.Contains("GetNullableConverter<global::System.DateOnly>", generated);
+        Assert.Contains("JsonMetadataServices.Int128Converter", generated);
+        Assert.Contains("JsonMetadataServices.UInt128Converter", generated);
+        Assert.Contains("JsonMetadataServices.HalfConverter", generated);
+        Assert.Contains("JsonMetadataServices.JsonElementConverter", generated);
+        Assert.Contains("JsonMetadataServices.JsonNodeConverter", generated);
+        Assert.Contains("JsonMetadataServices.JsonObjectConverter", generated);
+        Assert.Contains("JsonMetadataServices.ObjectConverter", generated);
+        Assert.DoesNotContain("CreateObjectInfo<object>", generated);
+        Assert.DoesNotContain("CreateObjectInfo<global::System.Text.Json.JsonElement>", generated);
+    }
+
+    [Fact]
+    public void Generated_mode_round_trips_a_mutable_struct_through_its_box()
+    {
+        const string src = """
+            using Shiny.DocumentDb;
+            namespace Sample;
+
+            public struct Point { public int X { get; set; } public int Y { get; set; } }
+            public class Doc
+            {
+                public string Id { get; set; } = "";
+                public Point Where { get; set; }
+            }
+
+            [Document(typeof(Doc), Serialization = DocumentSerialization.Generated)]
+            public partial class GenContext : DocumentContext { }
+            """;
+
+        var (generated, diagnostics, output) = GeneratorHarness.Run(src);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(GeneratorHarness.OutputErrors(output));   // was CS0445: cannot modify the result of an unboxing conversion
+        Assert.Contains("Unsafe.Unbox<global::Sample.Point>(x).X = v!", generated);
+    }
+
+    [Fact]
+    public void Nested_context_is_reopened_inside_its_containing_type()
+    {
+        const string src = """
+            using Shiny.DocumentDb;
+            namespace Sample;
+
+            public class Doc { public string Id { get; set; } = ""; }
+
+            public static partial class Feature
+            {
+                [Document(typeof(Doc), Table = "docs", Serialization = DocumentSerialization.Generated)]
+                public partial class FeatureContext : DocumentContext { }
+            }
+
+            public static class Usage
+            {
+                public static void Wire(Microsoft.Extensions.DependencyInjection.IServiceCollection services)
+                    => services.AddFeatureContext(_ => { });
+
+                public static DocumentSet<Doc> Set(Feature.FeatureContext ctx) => ctx.Docs;
+            }
+            """;
+
+        var (generated, diagnostics, output) = GeneratorHarness.Run(src);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(GeneratorHarness.OutputErrors(output));
+        Assert.Contains("partial class Feature", generated);
+        Assert.Contains("static class Feature_FeatureContextRegistration", generated);
+        Assert.Contains("global::Sample.Feature.FeatureContext.ConfigureModel(options)", generated);
+    }
+
+    [Fact]
+    public void DDB004_on_generic_context()
+    {
+        const string src = """
+            using Shiny.DocumentDb;
+            namespace Sample;
+
+            public class Doc { public string Id { get; set; } = ""; }
+
+            [Document(typeof(Doc))]
+            public partial class GenericContext<T> : DocumentContext { }
+            """;
+
+        var (generated, diagnostics, _) = GeneratorHarness.Run(src);
+
+        Assert.Contains(diagnostics, d => d.Id == "DDB004");
+        Assert.DoesNotContain("GenericContext", generated);
+    }
+
+    [Fact]
+    public void DDB004_on_context_nested_in_a_non_partial_or_private_scope()
+    {
+        const string nonPartial = """
+            using Shiny.DocumentDb;
+            namespace Sample;
+
+            public class Doc { public string Id { get; set; } = ""; }
+
+            public static class Outer
+            {
+                [Document(typeof(Doc))]
+                public partial class InnerContext : DocumentContext { }
+            }
+            """;
+        Assert.Contains(GeneratorHarness.Run(nonPartial).Diagnostics, d => d.Id == "DDB004");
+
+        const string hidden = """
+            using Shiny.DocumentDb;
+            namespace Sample;
+
+            public class Doc { public string Id { get; set; } = ""; }
+
+            public static partial class Outer
+            {
+                [Document(typeof(Doc))]
+                private partial class InnerContext : DocumentContext { }
+            }
+            """;
+        Assert.Contains(GeneratorHarness.Run(hidden).Diagnostics, d => d.Id == "DDB004");
     }
 }

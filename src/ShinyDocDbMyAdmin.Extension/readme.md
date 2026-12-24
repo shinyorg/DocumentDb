@@ -29,8 +29,15 @@ Two things had to be true for that to work:
   uninstalling the extension leaves it and your saved connections alone.
 - **Blazor had to be told to allow it.** The interactive server render mode emits
   `Content-Security-Policy: frame-ancestors 'self'` *and* `X-Frame-Options: SAMEORIGIN` by default, so
-  the frame would render nothing. `ShinyDocDbMyAdmin__FrameAncestors` (see `Program.cs`) opts out; the
-  extension sets it to `*` on the container it creates, and nothing else sets it.
+  the frame would render nothing. `ShinyDocDbMyAdmin__FrameAncestors` (see `Program.cs`) relaxes it to
+  a list of allowed embedders; the extension sets it on the container it creates, and nothing else sets
+  it. The list is never "any": Docker Desktop does not document the origin it serves extension UIs from,
+  so the tab reads its own (`location.origin`, plus `location.ancestorOrigins` because frame-ancestors is
+  checked against every ancestor) and sends an exact origin for http(s) pages, or the scheme alone
+  (e.g. `docker-desktop-extension:`) for a custom-scheme or opaque one. A container created by an older
+  version with `any` is refused by the app and shown as not embeddable - Remove and Start recreates it.
+- **The port is published on loopback only** (`-p 127.0.0.1:{port}:8080`). The app has no login of its
+  own, so publishing it on every interface would open your databases to the local network.
 
 A container started **without** that variable — one from before this existed, or one someone ran by
 hand — cannot be framed. The tab detects that by reading `Config.Env` rather than trying to observe the
@@ -98,8 +105,9 @@ silently split. Two of those bit us:
 - `docker ps --format '{{json .}}'` contains a space, and splits. `scan()` uses `docker ps -q` and
   then `docker inspect` instead — ids cannot be split, and the provider match reads `Config.Image`
   from the inspect output anyway.
-- A bare `*` is a **glob**, so `-e …FrameAncestors=*` is rejected. The app accepts `any` as an equal
-  spelling, and that is what the extension sends.
+- A space or quote in an argument is refused too, so the frame-ancestors list goes over as
+  comma-separated sources without quotes (`docker-desktop-extension:,http://localhost:3000`); the app
+  turns the commas back into a CSP source list.
 - **Every relational connection string contains `;`**, so seeded connections cannot be passed
   literally at all. They go over `Shiny__DocumentDb__{name}__ConnectionStringBase64`, which
   `ProvidedConnections` decodes — base64's alphabet contains no operator, glob or space.

@@ -303,6 +303,23 @@ public class UniqueIndexSqliteTests
     }
 
     [Fact]
+    public void Keys_CompositePartsContainingTheSeparator_DoNotCollide()
+    {
+        // Regression: composite parts were joined with U+001F unescaped, so a value containing the separator
+        // ("eu" + U+001F + "s" + "x") produced the same key as two different parts ("eu", "x").
+        var indexes = MappingsOf(o => o.ConfigureDocument<UqKeyDoc>(cfg => cfg.MapUniqueIndex(x => new { x.Region, x.Email }))).ResolveUniqueIndexes(typeof(UqKeyDoc));
+
+        var split = Assert.Single(Keys(indexes, new UqKeyDoc { Id = "k1", Region = "eu", Email = "x\u001Fsy" }));
+        var shifted = Assert.Single(Keys(indexes, new UqKeyDoc { Id = "k2", Region = "eu\u001Fsx", Email = "y" }));
+        Assert.NotEqual(split.Key, shifted.Key);
+
+        // The escape character itself is escaped too.
+        var escaped = Assert.Single(Keys(indexes, new UqKeyDoc { Id = "k3", Region = "eu\u001E", Email = "\u001Fsy" }));
+        var other = Assert.Single(Keys(indexes, new UqKeyDoc { Id = "k4", Region = "eu", Email = "\u001E\u001Fsy" }));
+        Assert.NotEqual(escaped.Key, other.Key);
+    }
+
+    [Fact]
     public void Diff_ClaimsNewEntriesAndReleasesDroppedOnes()
     {
         var indexes = MappingsOf(o => o.ConfigureDocument<UqKeyDoc>(cfg => cfg.MapUniqueIndex(x => x.Email))).ResolveUniqueIndexes(typeof(UqKeyDoc));

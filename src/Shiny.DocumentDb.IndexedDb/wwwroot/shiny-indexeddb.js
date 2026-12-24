@@ -1,13 +1,11 @@
-let db = null;
+// One connection per database name: several IndexedDbDocumentStore instances (each with its own DatabaseName) live
+// side by side in the same module, so every call names its database. An entry remembers the union of object stores
+// every store on that database needs, and the version they asked for, so a dropped connection can be reopened.
+const connections = new Map(); // databaseName -> { db, version, storeNames: Set<string>, queue: Promise }
 
-export async function initialize(databaseName, version, storeNames) {
-    if (db) {
-        db.close();
-        db = null;
-    }
-
+function openDatabase(databaseName, version, storeNames) {
     return new Promise((resolve, reject) => {
-        const request = indexedDB.open(databaseName, version);
+        const request = version === undefined ? indexedDB.open(databaseName) : indexedDB.open(databaseName, version);
 
         request.onupgradeneeded = (event) => {
             const database = event.target.result;
@@ -19,18 +17,74 @@ export async function initialize(databaseName, version, storeNames) {
             }
         };
 
-        request.onsuccess = (event) => {
-            db = event.target.result;
-            resolve();
-        };
-
-        request.onerror = (event) => {
-            reject(new Error(`Failed to open IndexedDB: ${event.target.error}`));
-        };
+        // Another connection (another tab, or an older one here) still holds the database open at the old version.
+        // Those connections close themselves on 'versionchange', after which this open proceeds.
+        request.onblocked = () => console.warn(`Shiny IndexedDB: opening '${databaseName}' is waiting for other connections to close.`);
+        request.onsuccess = (event) => resolve(event.target.result);
+        request.onerror = (event) => reject(new Error(`Failed to open IndexedDB '${databaseName}': ${event.target.error}`));
     });
 }
 
-export async function get(storeName, key) {
+// Opens the database at its current version, then — when the requested version is newer or an object store some
+// mapping needs is missing (a store added after the database was first created) — reopens it one version up so
+// onupgradeneeded can create the missing stores. Object stores can only be created during a version change.
+async function connect(databaseName, entry) {
+    let db = await openDatabase(databaseName, undefined, entry.storeNames);
+    const missing = [...entry.storeNames].some(n => !db.objectStoreNames.contains(n));
+    if (db.version < entry.version || missing) {
+        const next = Math.max(entry.version, db.version + 1);
+        db.close();
+        db = await openDatabase(databaseName, next, entry.storeNames);
+    }
+    // Close when another connection upgrades the database so its upgrade is not blocked; the next call reopens.
+    db.onversionchange = () => {
+        db.close();
+        if (entry.db === db) entry.db = null;
+    };
+    db.onclose = () => {
+        if (entry.db === db) entry.db = null;
+    };
+    entry.db = db;
+    return db;
+}
+
+// Serializes connection work per database so concurrent initialize / reconnect calls don't race each other.
+function enqueue(entry, work) {
+    const run = entry.queue.then(work, work);
+    entry.queue = run.catch(() => {});
+    return run;
+}
+
+export async function initialize(databaseName, version, storeNames) {
+    let entry = connections.get(databaseName);
+    if (!entry) {
+        entry = { db: null, version: 1, storeNames: new Set(), queue: Promise.resolve() };
+        connections.set(databaseName, entry);
+    }
+    await enqueue(entry, async () => {
+        for (const n of storeNames) entry.storeNames.add(n);
+        entry.version = Math.max(entry.version, version);
+        const db = entry.db;
+        const satisfied = db && db.version >= entry.version && [...entry.storeNames].every(n => db.objectStoreNames.contains(n));
+        if (!satisfied) {
+            if (db) {
+                entry.db = null;
+                db.close();
+            }
+            await connect(databaseName, entry);
+        }
+    });
+}
+
+async function database(databaseName) {
+    const entry = connections.get(databaseName);
+    if (!entry) throw new Error(`IndexedDB '${databaseName}' has not been initialized.`);
+    if (entry.db) return entry.db;
+    return enqueue(entry, () => entry.db ?? connect(databaseName, entry));
+}
+
+export async function get(databaseName, storeName, key) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
@@ -45,7 +99,8 @@ export async function get(storeName, key) {
 
 // Called from [JSImport] — record arrives as a JSON string and is parsed here
 // because [JSImport] cannot marshal arbitrary objects.
-export async function put(storeName, recordJson) {
+export async function put(databaseName, storeName, recordJson) {
+    const db = await database(databaseName);
     const record = JSON.parse(recordJson);
     return new Promise((resolve, reject) => {
         // Resolve on tx.oncomplete (commit), not request.onsuccess — IndexedDB reports commit-time failures
@@ -61,7 +116,8 @@ export async function put(storeName, recordJson) {
 
 // Atomic insert: get-check-put inside a single readwrite transaction so a concurrent overlapping insert on the
 // same key can't both pass the existence check and both write. Returns 'inserted' or 'exists'.
-export async function insertIfAbsent(storeName, recordJson) {
+export async function insertIfAbsent(databaseName, storeName, recordJson) {
+    const db = await database(databaseName);
     const record = JSON.parse(recordJson);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
@@ -87,7 +143,8 @@ export async function insertIfAbsent(storeName, recordJson) {
 // stored version is read from the existing body at versionPath (a single top-level property, matching the C#
 // path) and compared to expectedVersion. Preserves the existing createdAt. Returns 'updated', 'missing', or
 // 'conflict:<storedVersion>'.
-export async function updateIfVersionMatches(storeName, recordJson, checkVersion, expectedVersion, versionPath) {
+export async function updateIfVersionMatches(databaseName, storeName, recordJson, checkVersion, expectedVersion, versionPath) {
+    const db = await database(databaseName);
     const record = JSON.parse(recordJson);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
@@ -121,7 +178,8 @@ export async function updateIfVersionMatches(storeName, recordJson, checkVersion
     });
 }
 
-export async function remove(storeName, key) {
+export async function remove(databaseName, storeName, key) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
@@ -142,7 +200,8 @@ export async function remove(storeName, key) {
 
 // Returns a JSON string of the records array — [JSImport] cannot marshal
 // arbitrary object arrays back to C# without serialization.
-export async function getAllByTypeName(storeName, typeName) {
+export async function getAllByTypeName(databaseName, storeName, typeName) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
@@ -154,7 +213,8 @@ export async function getAllByTypeName(storeName, typeName) {
     });
 }
 
-export async function countByTypeName(storeName, typeName) {
+export async function countByTypeName(databaseName, storeName, typeName) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
@@ -166,7 +226,8 @@ export async function countByTypeName(storeName, typeName) {
     });
 }
 
-export async function clearByTypeName(storeName, typeName) {
+export async function clearByTypeName(databaseName, storeName, typeName) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
@@ -187,7 +248,8 @@ export async function clearByTypeName(storeName, typeName) {
 }
 
 // Called from [JSImport] — records arrive as a JSON string and are parsed here.
-export async function batchPut(storeName, recordsJson) {
+export async function batchPut(databaseName, storeName, recordsJson) {
+    const db = await database(databaseName);
     const records = JSON.parse(recordsJson);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
@@ -199,10 +261,12 @@ export async function batchPut(storeName, recordsJson) {
 
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(new Error(`Batch put failed: ${tx.error}`));
+        tx.onabort = () => reject(new Error(`Batch put aborted: ${tx.error}`));
     });
 }
 
-export async function batchDelete(storeName, keys) {
+export async function batchDelete(databaseName, storeName, keys) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
@@ -213,6 +277,7 @@ export async function batchDelete(storeName, keys) {
 
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(new Error(`Batch delete failed: ${tx.error}`));
+        tx.onabort = () => reject(new Error(`Batch delete aborted: ${tx.error}`));
     });
 }
 
@@ -225,7 +290,8 @@ export async function batchDelete(storeName, keys) {
 // A reservation record is { key, id: owning document key, typeName: '~unique:<type>', data: index name }, so the
 // typeName index never returns it for a real type. Ops apply in order against an in-memory view, so two ops in one
 // batch claiming the same value collide. Returns 'ok', 'stale:<op>' or 'unique:<op>:<indexName>'.
-export async function writeDocuments(storeName, opsJson) {
+export async function writeDocuments(databaseName, storeName, opsJson) {
+    const db = await database(databaseName);
     const ops = JSON.parse(opsJson);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
@@ -298,7 +364,8 @@ export async function writeDocuments(storeName, opsJson) {
 
 // Clears every record under several type names in one transaction — a type's documents and its unique-index
 // reservations go together. Returns the number removed under the first type name.
-export async function clearByTypeNames(storeName, typeNames) {
+export async function clearByTypeNames(databaseName, storeName, typeNames) {
+    const db = await database(databaseName);
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);

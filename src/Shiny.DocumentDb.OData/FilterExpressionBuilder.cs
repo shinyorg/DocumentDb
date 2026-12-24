@@ -34,8 +34,18 @@ public static class FilterExpressionBuilder
         ArgumentNullException.ThrowIfNull(typeInfo);
 
         var parameter = Expression.Parameter(typeof(T), "x");
-        var body = BuildBool(node, parameter, typeInfo);
-        return Expression.Lambda<Func<T, bool>>(body, parameter);
+        try
+        {
+            var body = BuildBool(node, parameter, typeInfo);
+            return Expression.Lambda<Func<T, bool>>(body, parameter);
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException or InvalidCastException or InvalidOperationException)
+        {
+            // A literal that does not parse as its property's type (a bad Guid, an unknown enum member, an
+            // out-of-range number) or an operator the operands cannot take is the caller's malformed filter, not
+            // a server fault. ArgumentException is the contract the hosts map to 400 Bad Request.
+            throw new ArgumentException($"Invalid $filter: {ex.Message}", nameof(node), ex);
+        }
     }
 
     static Expression BuildBool(ODataFilterNode node, ParameterExpression parameter, JsonTypeInfo typeInfo)
@@ -75,6 +85,16 @@ public static class FilterExpressionBuilder
         }
 
         var (left, right) = BuildComparisonOperands(node.Left!, node.Right!, parameter, typeInfo);
+
+        // The store's LINQ surface has no ordered comparison for these types (the string grammar refuses it the
+        // same way), so gt/ge/lt/le on them is a request the engine cannot express for the caller's operands.
+        var ordered = node.BinaryOperator is ODataBinaryOperator.GreaterThan or ODataBinaryOperator.GreaterThanOrEqual
+            or ODataBinaryOperator.LessThan or ODataBinaryOperator.LessThanOrEqual;
+        var operandType = Nullable.GetUnderlyingType(left.Type) ?? left.Type;
+        if (ordered && (operandType == typeof(string) || operandType == typeof(bool) || operandType == typeof(Guid)))
+            throw new ArgumentException(
+                $"Invalid $filter: ordered comparison ('{node.BinaryOperator}') is not supported on '{operandType.Name}' values. " +
+                "Use eq/ne, or startswith/endswith/contains for text.");
 
         return node.BinaryOperator switch
         {
@@ -245,6 +265,11 @@ public static class FilterExpressionBuilder
                 return Expression.Call(StringConcat, Str(args[0], parameter, typeInfo), Str(args[1], parameter, typeInfo));
             case "year" or "month" or "day" or "hour" or "minute" or "second":
                 var dateExpr = BuildValue(args[0], parameter, typeInfo, typeof(DateTime));
+                // A Nullable<DateTime> has no Year; read the part off the underlying value. The store lowers the
+                // conversion away (a null date yields a null part, which compares false — OData's semantics).
+                var underlyingDate = Nullable.GetUnderlyingType(dateExpr.Type);
+                if (underlyingDate != null)
+                    dateExpr = Expression.Convert(dateExpr, underlyingDate);
                 return Expression.Property(dateExpr, DatePart(dateExpr.Type, name));
             default:
                 throw new ODataNotSupportedException($"Unsupported scalar function '{node.FunctionName}'.");

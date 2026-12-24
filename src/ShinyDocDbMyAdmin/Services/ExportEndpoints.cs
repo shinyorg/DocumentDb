@@ -35,6 +35,15 @@ public static class ExportEndpoints
                 SearchPaths = ParsePaths(context.Request.Query["qp"])
             };
 
+            // Checked before the first byte goes out: once the download has started there is no status
+            // code left to refuse it with. Browse refuses these too - this only makes the refusal a 400.
+            var unsafePath = query.Filters.Select(f => f.Path)
+                .Concat(query.SearchPaths)
+                .FirstOrDefault(p => !DocumentAdminService.IsEnvelopeColumn(p) && !JsonPathGuard.IsSafe(p));
+
+            if (unsafePath is not null)
+                return Results.BadRequest($"'{unsafePath}' is not a usable field path.");
+
             var fileName = $"{Sanitise(typeName)}.{ImportExportService.FileExtension(format)}";
             context.Response.ContentType = ImportExportService.ContentType(format);
             context.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
@@ -57,14 +66,14 @@ public static class ExportEndpoints
             foreach (var element in document.RootElement.EnumerateArray())
             {
                 var path = element.GetProperty("p").GetString();
-                if (string.IsNullOrWhiteSpace(path))
-                    continue;
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    var op = Enum.TryParse<FilterOperator>(element.GetProperty("o").GetString(), out var parsed)
+                        ? parsed
+                        : FilterOperator.Equals;
 
-                var op = Enum.TryParse<FilterOperator>(element.GetProperty("o").GetString(), out var parsed)
-                    ? parsed
-                    : FilterOperator.Equals;
-
-                filters.Add(new BrowseFilter(path, op, element.TryGetProperty("v", out var v) ? v.GetString() ?? "" : ""));
+                    filters.Add(new BrowseFilter(path, op, element.TryGetProperty("v", out var v) ? v.GetString() ?? "" : ""));
+                }
             }
             return filters;
         }

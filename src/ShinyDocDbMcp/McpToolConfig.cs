@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Shiny.DocumentDb.Extensions.AI;
 using ShinyDocDbMyAdmin.Providers;
 
 namespace ShinyDocDbMcp;
@@ -29,6 +30,9 @@ sealed class McpToolConfig
         var config = new McpToolConfig();
         string? configPath = null;
         string? types = null;
+        string? writable = null;
+        string? table = null;
+        int? maxPageSize = null;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -52,15 +56,19 @@ sealed class McpToolConfig
                     i++;
                     break;
                 case "--table":
-                    config.Table = Require(value, "--table");
+                    table = Require(value, "--table");
                     i++;
                     break;
                 case "--types":
                     types = Require(value, "--types");
                     i++;
                     break;
+                case "--writable":
+                    writable = Require(value, "--writable");
+                    i++;
+                    break;
                 case "--max-page-size":
-                    config.MaxPageSize = int.Parse(Require(value, "--max-page-size"));
+                    maxPageSize = ParsePositiveInt(Require(value, "--max-page-size"), "--max-page-size");
                     i++;
                     break;
                 case "--config":
@@ -94,13 +102,18 @@ sealed class McpToolConfig
             config = file;
         }
 
+        // Applied after the file for the same reason: an explicit command-line value always wins.
+        if (table != null)
+            config.Table = table;
+
+        if (maxPageSize != null)
+            config.MaxPageSize = maxPageSize.Value;
+
         if (types != null)
-        {
-            config.Collections = types
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(name => new McpCollectionConfig { Name = name })
-                .ToList();
-        }
+            config.Collections = Narrow(config.Collections, SplitList(types));
+
+        if (writable != null)
+            config.Collections = OptIntoWrites(config.Collections, SplitList(writable));
 
         if (config.Profile is null && (config.Provider is null || string.IsNullOrWhiteSpace(config.ConnectionString)))
             throw new UsageException("Supply either --profile <name>, or --provider <kind> --connection <string>.");
@@ -110,6 +123,52 @@ sealed class McpToolConfig
 
         return config;
     }
+
+    /// <summary>
+    /// What one collection may do. Reads always; writes only when BOTH locks are open — the server-wide
+    /// <see cref="AllowWrites"/> and the collection's own <see cref="McpCollectionConfig.Writes"/> — and never
+    /// on a scoped collection (a raw body on the schema-free lane cannot be checked against its scope).
+    /// </summary>
+    public DocumentAICapabilities CapabilitiesFor(McpCollectionConfig? declared)
+    {
+        var scoped = !string.IsNullOrWhiteSpace(declared?.Where);
+        if (!this.AllowWrites || scoped || declared is null)
+            return DocumentAICapabilities.ReadOnly;
+
+        return DocumentAICapabilities.ReadOnly | declared.WriteCapabilities();
+    }
+
+    /// <summary>
+    /// <c>--types</c> narrows the exposure; it does not redefine it. A name the config file already declares
+    /// keeps its declaration (scope, fields, write opt-in); a name it does not gets an open-field collection.
+    /// </summary>
+    static List<McpCollectionConfig> Narrow(List<McpCollectionConfig> declared, IReadOnlyList<string> names)
+        => names
+            .Select(name => declared.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
+                            ?? new McpCollectionConfig { Name = name })
+            .ToList();
+
+    /// <summary><c>--writable A,B</c>: the per-collection write opt-in, from the command line.</summary>
+    static List<McpCollectionConfig> OptIntoWrites(List<McpCollectionConfig> declared, IReadOnlyList<string> names)
+    {
+        var result = declared.ToList();
+        var missing = names.Where(name => !result.Any(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)));
+        result.AddRange(missing.Select(name => new McpCollectionConfig { Name = name }).ToList());
+
+        var optedIn = result.Where(c => names.Contains(c.Name, StringComparer.OrdinalIgnoreCase));
+        foreach (var collection in optedIn)
+            collection.Writes = [.. McpCollectionConfig.AllWrites];
+
+        return result;
+    }
+
+    static string[] SplitList(string value)
+        => value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    static int ParsePositiveInt(string value, string name)
+        => int.TryParse(value, out var parsed)
+            ? parsed
+            : throw new UsageException($"{name} must be a whole number (got '{value}').");
 
     static string Require(string? value, string name)
         => value is null || value.StartsWith("--", StringComparison.Ordinal)
@@ -136,6 +195,26 @@ sealed class McpCollectionConfig
 
     /// <summary>Declared fields. Empty means open-field mode (the model may name any path).</summary>
     public List<McpFieldConfig> Fields { get; set; } = new();
+
+    /// <summary>
+    /// The write operations this collection opts into — any of <c>insert</c>, <c>update</c>, <c>delete</c>.
+    /// Empty (the default) keeps it read-only even under <c>--allow-writes</c>; both locks must be open.
+    /// </summary>
+    public List<string> Writes { get; set; } = new();
+
+    internal static readonly string[] AllWrites = ["insert", "update", "delete"];
+
+    internal DocumentAICapabilities WriteCapabilities()
+        => this.Writes.Aggregate(DocumentAICapabilities.None, (caps, write) => caps | ParseWrite(write));
+
+    DocumentAICapabilities ParseWrite(string write) => write.Trim().ToLowerInvariant() switch
+    {
+        "insert" => DocumentAICapabilities.Insert,
+        "update" => DocumentAICapabilities.Update,
+        "delete" => DocumentAICapabilities.Delete,
+        _ => throw new UsageException(
+            $"Collection '{this.Name}' lists unknown write '{write}'. Known: {string.Join(", ", AllWrites)}.")
+    };
 }
 
 sealed class McpFieldConfig

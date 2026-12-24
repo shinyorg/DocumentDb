@@ -34,9 +34,12 @@ public sealed class SyncDocumentOptions<T> where T : class
     public InboundApplyMode InboundMode { get; set; } = InboundApplyMode.Upsert;
 
     /// <summary>
-    /// Opt into the field-level merge-patch conflict resolver for this type. When enabled the supplied
-    /// sync delegate produces an RFC 7396 merged payload for <c>ConflictResolution.UseMerged(...)</c>
-    /// instead of delegating to the app's <c>OnConflict</c>.
+    /// Opt into the field-level merge conflict resolver for this type. When enabled the supplied sync
+    /// delegate answers <c>ConflictResolution.UseMerged(...)</c> instead of delegating to the app's
+    /// <c>OnConflict</c>: the server document, overlaid with the local fields that differ from it. Shiny.Data.Sync
+    /// does not carry the common base version, so a field changed on both sides resolves to the local value,
+    /// and a <c>null</c>/absent local value never clears a server value (a serialized entity carries nulls for
+    /// every unset member). Nested objects merge member by member.
     /// </summary>
     public bool UseMergePatchConflicts { get; set; }
 }

@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 using System.Text;
 using Microsoft.CodeAnalysis;
 
@@ -18,6 +19,7 @@ static class MetadataCollector
     public static ImmutableArray<MetaType> Collect(
         IReadOnlyList<INamedTypeSymbol> roots, Compilation compilation, Location location, List<DiagInfo> diagnostics)
     {
+        var available = AvailableConverters(compilation);
         var byFullName = new Dictionary<string, MetaType>();
         var usedSafe = new HashSet<string>();
         var objectQueue = new Queue<INamedTypeSymbol>();
@@ -94,7 +96,7 @@ static class MetadataCollector
                 }
 
                 var conv = $"{Svc}.GetNullableConverter<{uFull}>(o)";
-                if (PrimitiveConverter(underlying) == null && underlying.TypeKind != TypeKind.Enum)
+                if (PrimitiveConverter(underlying, available) == null && underlying.TypeKind != TypeKind.Enum)
                 {
                     diagnostics.Add(new DiagInfo(Diagnostics.UnsupportedGeneratedType, loc, full, "nullable of an unsupported value type"));
                     return;
@@ -128,11 +130,21 @@ static class MetadataCollector
                 return;
             }
 
-            // primitive value
-            var prim = PrimitiveConverter(t);
+            // primitive value. Checked before the collection and plain-object walks: JsonArray/JsonObject are
+            // IEnumerable, and object/JsonElement have a parameterless constructor — walked as objects they would
+            // serialize as an empty {} and silently lose their contents.
+            var prim = PrimitiveConverter(t, available);
             if (prim != null)
             {
                 byFullName[full] = new MetaType(MetaKind.Value, full, Safe(full), prim, null, null, Empty);
+                return;
+            }
+
+            var missing = BuiltInConverterName(t);
+            if (missing != null)
+            {
+                diagnostics.Add(new DiagInfo(Diagnostics.UnsupportedGeneratedType, loc, full,
+                    $"the referenced System.Text.Json has no JsonMetadataServices.{missing} — reference System.Text.Json 8 or later"));
                 return;
             }
 
@@ -207,7 +219,7 @@ static class MetadataCollector
             foreach (var member in EnumerateProperties(obj))
             {
                 var (clr, json, propType) = member;
-                props.Add(new MetaProp(clr, json, propType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), full));
+                props.Add(new MetaProp(clr, json, propType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), full, obj.IsValueType));
                 Register(propType, location);
             }
 
@@ -389,34 +401,71 @@ static class MetadataCollector
         return false;
     }
 
-    static string? PrimitiveConverter(ITypeSymbol t)
+    const string MetadataServices = "System.Text.Json.Serialization.Metadata.JsonMetadataServices";
+
+    /// <summary>The static converter properties the referenced System.Text.Json's JsonMetadataServices exposes.</summary>
+    static HashSet<string> AvailableConverters(Compilation compilation)
     {
-        const string M = "global::System.Text.Json.Serialization.Metadata.JsonMetadataServices.";
+        var services = compilation.GetTypeByMetadataName(MetadataServices);
+        var names = new HashSet<string>();
+        if (services == null)
+            return names;
+
+        foreach (var member in services.GetMembers().OfType<IPropertySymbol>().Where(p => p.IsStatic))
+            names.Add(member.Name);
+        return names;
+    }
+
+    static string? PrimitiveConverter(ITypeSymbol t, HashSet<string> available)
+    {
+        var name = BuiltInConverterName(t);
+        return name != null && available.Contains(name)
+            ? "global::" + MetadataServices + "." + name
+            : null;
+    }
+
+    /// <summary>The JsonMetadataServices converter STJ itself uses for a built-in value type, or null for anything else.</summary>
+    static string? BuiltInConverterName(ITypeSymbol t)
+    {
         switch (t.SpecialType)
         {
-            case SpecialType.System_String: return M + "StringConverter";
-            case SpecialType.System_Boolean: return M + "BooleanConverter";
-            case SpecialType.System_Byte: return M + "ByteConverter";
-            case SpecialType.System_SByte: return M + "SByteConverter";
-            case SpecialType.System_Int16: return M + "Int16Converter";
-            case SpecialType.System_UInt16: return M + "UInt16Converter";
-            case SpecialType.System_Int32: return M + "Int32Converter";
-            case SpecialType.System_UInt32: return M + "UInt32Converter";
-            case SpecialType.System_Int64: return M + "Int64Converter";
-            case SpecialType.System_UInt64: return M + "UInt64Converter";
-            case SpecialType.System_Single: return M + "SingleConverter";
-            case SpecialType.System_Double: return M + "DoubleConverter";
-            case SpecialType.System_Decimal: return M + "DecimalConverter";
-            case SpecialType.System_Char: return M + "CharConverter";
-            case SpecialType.System_DateTime: return M + "DateTimeConverter";
+            case SpecialType.System_Object: return "ObjectConverter";
+            case SpecialType.System_String: return "StringConverter";
+            case SpecialType.System_Boolean: return "BooleanConverter";
+            case SpecialType.System_Byte: return "ByteConverter";
+            case SpecialType.System_SByte: return "SByteConverter";
+            case SpecialType.System_Int16: return "Int16Converter";
+            case SpecialType.System_UInt16: return "UInt16Converter";
+            case SpecialType.System_Int32: return "Int32Converter";
+            case SpecialType.System_UInt32: return "UInt32Converter";
+            case SpecialType.System_Int64: return "Int64Converter";
+            case SpecialType.System_UInt64: return "UInt64Converter";
+            case SpecialType.System_Single: return "SingleConverter";
+            case SpecialType.System_Double: return "DoubleConverter";
+            case SpecialType.System_Decimal: return "DecimalConverter";
+            case SpecialType.System_Char: return "CharConverter";
+            case SpecialType.System_DateTime: return "DateTimeConverter";
         }
-        switch (t.ToDisplayString())
+        // Strip a nullable reference annotation: a 'JsonNode?' or 'Uri?' property is the same type as its
+        // unannotated form and must resolve to the same converter.
+        switch (t.WithNullableAnnotation(NullableAnnotation.None).ToDisplayString())
         {
-            case "System.Guid": return M + "GuidConverter";
-            case "System.DateTimeOffset": return M + "DateTimeOffsetConverter";
-            case "System.TimeSpan": return M + "TimeSpanConverter";
-            case "System.Uri": return M + "UriConverter";
-            case "System.Version": return M + "VersionConverter";
+            case "System.Guid": return "GuidConverter";
+            case "System.DateTimeOffset": return "DateTimeOffsetConverter";
+            case "System.TimeSpan": return "TimeSpanConverter";
+            case "System.DateOnly": return "DateOnlyConverter";
+            case "System.TimeOnly": return "TimeOnlyConverter";
+            case "System.Int128": return "Int128Converter";
+            case "System.UInt128": return "UInt128Converter";
+            case "System.Half": return "HalfConverter";
+            case "System.Uri": return "UriConverter";
+            case "System.Version": return "VersionConverter";
+            case "System.Text.Json.JsonElement": return "JsonElementConverter";
+            case "System.Text.Json.JsonDocument": return "JsonDocumentConverter";
+            case "System.Text.Json.Nodes.JsonNode": return "JsonNodeConverter";
+            case "System.Text.Json.Nodes.JsonObject": return "JsonObjectConverter";
+            case "System.Text.Json.Nodes.JsonArray": return "JsonArrayConverter";
+            case "System.Text.Json.Nodes.JsonValue": return "JsonValueConverter";
             default: return null;
         }
     }
@@ -538,10 +587,15 @@ static class MetadataEmitter
                 foreach (var p in t.Properties)
                 {
                     var json = p.JsonName == null ? "null" : "\"" + Escape(p.JsonName) + "\"";
+                    // A struct arrives boxed; ((S)x).P = v would assign into an unboxed copy (CS0445). Write through
+                    // the box instead — the same thing System.Text.Json's own source generator emits.
+                    var target = p.OwnerIsValueType
+                        ? "global::System.Runtime.CompilerServices.Unsafe.Unbox<" + p.OwnerFullName + ">(x)"
+                        : "((" + p.OwnerFullName + ")x)";
                     sb.Append(inner).Append("        Prop<").Append(p.PropTypeFullName).Append(">(o, typeof(")
                       .Append(p.OwnerFullName).Append("), \"").Append(Escape(p.ClrName)).Append("\", ").Append(json)
                       .Append(", static x => ((").Append(p.OwnerFullName).Append(")x).").Append(p.ClrName)
-                      .Append(", static (x, v) => ((").Append(p.OwnerFullName).Append(")x).").Append(p.ClrName)
+                      .Append(", static (x, v) => ").Append(target).Append('.').Append(p.ClrName)
                       .AppendLine(" = v!),");
                 }
                 sb.Append(inner).AppendLine("    }");

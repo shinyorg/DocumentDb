@@ -50,6 +50,11 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
         if (!derives)
             diagnostics.Add(new DiagInfo(Diagnostics.NotDocumentContext, node.Identifier.GetLocation(), symbol.Name));
 
+        var containers = ContainingTypes(symbol);
+        var shapeProblem = ContextShapeProblem(symbol, containers);
+        if (shapeProblem != null)
+            diagnostics.Add(new DiagInfo(Diagnostics.UnsupportedContextShape, node.Identifier.GetLocation(), symbol.Name, shapeProblem));
+
         var docs = new List<DocumentDecl>();
         var generatedRoots = new List<INamedTypeSymbol>();
         var usedSetNames = new Dictionary<string, bool>(System.StringComparer.Ordinal);
@@ -106,17 +111,81 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
             ? MetadataCollector.Collect(generatedRoots, compilation, node.Identifier.GetLocation(), diagnostics)
             : ImmutableArray<MetaType>.Empty;
 
+        var containerNames = containers.Select(c => c.Name).ToList();
+        var everyLevelPublic = symbol.DeclaredAccessibility == Accessibility.Public
+                               && containers.All(c => c.DeclaredAccessibility == Accessibility.Public);
+
         return new ContextModel(
             ns,
+            new EquatableArray<string>(containers.Select(ContainerDeclaration).ToImmutableArray()),
+            string.Concat(containerNames.Select(n => n + "_")),
+            string.Join(".", containerNames.Concat(new[] { symbol.Name })),
             symbol.Name,
-            symbol.DeclaredAccessibility == Accessibility.Public ? "public" : "internal",
+            everyLevelPublic ? "public" : "internal",
             HasStoreConstructor(symbol),
-            isPartial && derives,
+            isPartial && derives && shapeProblem == null,
             emitDi,
             new EquatableArray<DocumentDecl>(docs.ToImmutableArray()),
             new EquatableArray<MetaType>(generatedMeta),
             new EquatableArray<DiagInfo>(diagnostics.ToImmutableArray())
         );
+    }
+
+    /// <summary>The types the context is nested in, outermost first.</summary>
+    static List<INamedTypeSymbol> ContainingTypes(INamedTypeSymbol symbol)
+    {
+        var result = new List<INamedTypeSymbol>();
+        for (var t = symbol.ContainingType; t != null; t = t.ContainingType)
+            result.Insert(0, t);
+        return result;
+    }
+
+    // Why the generator cannot extend this context, or null when it can. The emitted registration class and
+    // metadata resolver are top-level types that name the context, so every level must be reachable from the
+    // namespace, and the context partial has to be re-opened inside each containing type.
+    static string? ContextShapeProblem(INamedTypeSymbol symbol, List<INamedTypeSymbol> containers)
+    {
+        if (symbol.IsGenericType || containers.Any(c => c.IsGenericType))
+            return "generic DocumentContext types (or contexts nested in a generic type) are not supported — declare a non-generic context";
+
+        var hidden = containers.Concat(new[] { symbol })
+            .FirstOrDefault(t => t.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal));
+        if (hidden != null)
+            return $"'{hidden.Name}' is {AccessibilityText(hidden.DeclaredAccessibility)}, so the generated registration cannot reach the context — make it public or internal";
+
+        var sealedContainer = containers.FirstOrDefault(c => !IsPartialEverywhere(c));
+        if (sealedContainer != null)
+            return $"its containing type '{sealedContainer.Name}' is not declared 'partial'";
+
+        return null;
+    }
+
+    static bool IsPartialEverywhere(INamedTypeSymbol type)
+        => type.DeclaringSyntaxReferences.Length > 0
+           && type.DeclaringSyntaxReferences
+               .Select(r => r.GetSyntax())
+               .OfType<TypeDeclarationSyntax>()
+               .All(d => d.Modifiers.Any(m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PartialKeyword)));
+
+    static string AccessibilityText(Accessibility accessibility) => accessibility switch
+    {
+        Accessibility.Private => "private",
+        Accessibility.Protected => "protected",
+        Accessibility.ProtectedAndInternal => "private protected",
+        _ => accessibility.ToString().ToLowerInvariant()
+    };
+
+    static string ContainerDeclaration(INamedTypeSymbol type)
+    {
+        var keyword = (type.IsRecord, type.TypeKind) switch
+        {
+            (true, TypeKind.Struct) => "record struct",
+            (true, _) => "record",
+            (false, TypeKind.Struct) => "struct",
+            (false, TypeKind.Interface) => "interface",
+            _ => "class"
+        };
+        return $"partial {keyword} {type.Name}";
     }
 
     static bool DerivesFromDocumentContext(INamedTypeSymbol symbol)
@@ -159,10 +228,18 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
             indent = "    ";
         }
 
-        // ── the context partial ──
-        sb.Append(indent).Append("partial class ").Append(m.Name).AppendLine();
-        sb.Append(indent).AppendLine("{");
-        var body = indent + "    ";
+        // ── the context partial, re-opened inside each containing type ──
+        var outer = indent;
+        foreach (var container in m.ContainingTypes)
+        {
+            sb.Append(outer).AppendLine(container);
+            sb.Append(outer).AppendLine("{");
+            outer += "    ";
+        }
+
+        sb.Append(outer).Append("partial class ").Append(m.Name).AppendLine();
+        sb.Append(outer).AppendLine("{");
+        var body = outer + "    ";
 
         if (!m.HasStoreConstructor)
         {
@@ -185,7 +262,9 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
 
         EmitConfigureModel(sb, body, m);
 
-        sb.Append(indent).AppendLine("}");
+        sb.Append(outer).AppendLine("}");
+        for (var level = m.ContainingTypes.Count - 1; level >= 0; level--)
+            sb.Append(indent).Append(new string(' ', level * 4)).AppendLine("}");
 
         // ── DI extension ──
         if (m.EmitDi)
@@ -243,7 +322,10 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
             if (d.Table == null && d.IdProperty == null)
                 continue;
 
-            sb.Append(inner).Append("options.ConfigureDocument<").Append(d.TypeFullName).AppendLine(">(cfg =>");
+            // Called statically: the generated file has no 'using Shiny.DocumentDb;', so the extension form only
+            // binds when the context happens to live under the Shiny.DocumentDb namespace.
+            sb.Append(inner).Append("global::Shiny.DocumentDb.ConfigureDocumentExtensions.ConfigureDocument<")
+              .Append(d.TypeFullName).AppendLine(">(options, cfg =>");
             sb.Append(inner).AppendLine("{");
             if (d.Table != null)
                 sb.Append(inner).Append("    cfg.Table = \"").Append(Escape(d.Table)).AppendLine("\";");
@@ -267,10 +349,10 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
 
     static void EmitRegistration(StringBuilder sb, string indent, ContextModel m)
     {
-        var ctxName = m.Namespace == null ? "global::" + m.Name : "global::" + m.Namespace + "." + m.Name;
+        var ctxName = m.GlobalName;
         var body = indent + "    ";
 
-        sb.Append(indent).Append(m.Accessibility).Append(" static class ").Append(m.Name).AppendLine("Registration");
+        sb.Append(indent).Append(m.Accessibility).Append(" static class ").AppendLine(m.RegistrationName);
         sb.Append(indent).AppendLine("{");
 
         // Add<Context> — per-context store + scoped context. The request-scoped registration for ASP.NET Core.
@@ -308,7 +390,7 @@ public sealed class DocumentContextGenerator : IIncrementalGenerator
         sb.Append(deep).AppendLine("services,");
         sb.Append(deep).AppendLine("options =>");
         sb.Append(deep).AppendLine("{");
-        sb.Append(deep).Append("    ").Append(m.Name).AppendLine(".ConfigureModel(options);");
+        sb.Append(deep).Append("    ").Append(ctxName).AppendLine(".ConfigureModel(options);");
         sb.Append(deep).AppendLine("    configure(options);");
         sb.Append(deep).AppendLine("},");
         sb.Append(deep).Append("static session => new ").Append(ctxName).AppendLine("(session));");

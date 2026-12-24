@@ -72,7 +72,7 @@ sealed class SqlPredicateEmitter
     {
         LogicalNode l => $"({this.Predicate(l.Left)}{(l.Op == LogicalOp.And ? " AND " : " OR ")}{this.Predicate(l.Right)})",
         NotNode n => $"NOT ({this.Predicate(n.Operand)})",
-        CompareNode c => $"({this.Operand(c.Left, c.Right)}{CompareOpSql(c.Op)}{this.Operand(c.Right, c.Left)})",
+        CompareNode c => this.Compare(c),
         NullCheckRootNode nr => $"({this.provider.JsonNullCheck(Column(nr.Source), nr.JsonPath, nr.IsNull)})",
         JsonKindNode jk => $"({this.provider.JsonKindCheck(Column(jk.Source), jk.JsonPath, jk.Kind)})",
         NullCheckExprNode ne => $"({this.Value(ne.Target)}{(ne.IsNull ? " IS NULL" : " IS NOT NULL")})",
@@ -179,7 +179,12 @@ sealed class SqlPredicateEmitter
     {
         // Escape LIKE metacharacters in the search literal so Contains("10%") matches literal "10%", not "10"
         // followed by any suffix — and so results match the in-memory providers' literal String.Contains.
-        var arg = node.Argument is string s ? this.provider.EscapeLikePattern(s) : node.Argument;
+        var arg = node.Argument switch
+        {
+            string s => this.provider.EscapeLikePattern(s),
+            char ch => this.provider.EscapeLikePattern(ch.ToString()),
+            var other => other
+        };
         // Match the original visitor: allocate the argument parameter before emitting the target.
         var paramName = this.AddParameter(arg);
         var target = this.Value(node.Target);
@@ -282,6 +287,31 @@ sealed class SqlPredicateEmitter
         _ => throw new NotSupportedException($"Arithmetic operator '{op}' is not supported.")
     };
 
+    string Compare(CompareNode node)
+    {
+        var emptyCheck = this.EmptyStringCheck(node);
+        return emptyCheck != null
+            ? $"({emptyCheck})"
+            : $"({this.Operand(node.Left, node.Right)}{CompareOpSql(node.Op)}{this.Operand(node.Right, node.Left)})";
+    }
+
+    // field == "" / field != "" on a provider that needs an exact empty-string test (Oracle: '' is NULL).
+    string? EmptyStringCheck(CompareNode node)
+    {
+        if (node.Op is not (CompareOp.Equal or CompareOp.NotEqual))
+            return null;
+
+        var (field, constant) = node switch
+        {
+            { Left: RootFieldNode f, Right: ConstantNode k } => (f, k),
+            { Left: ConstantNode k, Right: RootFieldNode f } => (f, k),
+            _ => ((RootFieldNode?)null, (ConstantNode?)null)
+        };
+        return field != null && constant?.Value is ""
+            ? this.provider.JsonEmptyStringCheck(Column(field.Source), field.JsonPath, node.Op == CompareOp.Equal)
+            : null;
+    }
+
     static string CompareOpSql(CompareOp op) => op switch
     {
         CompareOp.Equal => " = ",
@@ -307,17 +337,22 @@ sealed class SqlPredicateEmitter
         _ => value
     };
 
+    // Every literal separator is quoted and the invariant culture is used, so the bound string matches the
+    // ISO-8601 text System.Text.Json wrote regardless of the current culture (th-TH would otherwise format a
+    // Buddhist-calendar year; a culture with a non-':' time separator would change the "HH:mm" separators).
+    const string IsoSeconds = "yyyy'-'MM'-'dd'T'HH':'mm':'ss";
+    const string IsoFraction = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'FFFFFFF";
+    const string IsoOffset = "zzz";
+
     static string FormatDateTime(DateTime dt)
     {
         var fractional = dt.Ticks % TimeSpan.TicksPerSecond;
-        var baseFmt = fractional != 0
-            ? dt.ToString("yyyy-MM-ddTHH:mm:ss.FFFFFFF")
-            : dt.ToString("yyyy-MM-ddTHH:mm:ss");
+        var baseFmt = dt.ToString(fractional != 0 ? IsoFraction : IsoSeconds, CultureInfo.InvariantCulture);
 
         return dt.Kind switch
         {
             DateTimeKind.Utc => baseFmt + "Z",
-            DateTimeKind.Local => baseFmt + dt.ToString("zzz"),
+            DateTimeKind.Local => baseFmt + dt.ToString(IsoOffset, CultureInfo.InvariantCulture),
             _ => baseFmt
         };
     }
@@ -325,10 +360,8 @@ sealed class SqlPredicateEmitter
     static string FormatDateTimeOffset(DateTimeOffset dto)
     {
         var fractional = dto.Ticks % TimeSpan.TicksPerSecond;
-        var baseFmt = fractional != 0
-            ? dto.ToString("yyyy-MM-ddTHH:mm:ss.FFFFFFF")
-            : dto.ToString("yyyy-MM-ddTHH:mm:ss");
+        var baseFmt = dto.ToString(fractional != 0 ? IsoFraction : IsoSeconds, CultureInfo.InvariantCulture);
 
-        return baseFmt + dto.ToString("zzz");
+        return baseFmt + dto.ToString(IsoOffset, CultureInfo.InvariantCulture);
     }
 }

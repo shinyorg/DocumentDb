@@ -92,8 +92,8 @@ bundle.
 
 **Read-only is a property of the tool surface, not a prompt.** `AiToolSurface` registers nine
 functions and every one is a read. The write paths on `DocumentAdminService` - and `ExecuteSql`,
-whose only guard is a read-only profile flag plus a string check on statement text - are never
-registered, so there is no function for a model to call however it is asked. `AiToolSurface.ToolNames`
+whose read-only guard is a keyword check on statement text plus a rolled-back transaction - are never
+registered, so there is no function for a model to call however it is asked. `AiToolSurface.ReadOnlyToolNames`
 pins the list and a test asserts against it.
 
 `ShinyDocDbMyAdmin:DisableAi` removes the feature for demo deployments: `Program.cs` skips the service

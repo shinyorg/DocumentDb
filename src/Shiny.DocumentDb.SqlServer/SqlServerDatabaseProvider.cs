@@ -130,7 +130,7 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
         var geomIns = this.PortableSpatial ? "" : ", geom";
         var geomVal = this.PortableSpatial ? "" : ", s.geom";
         return $"""
-        MERGE [{tableName}_spatial] AS t
+        MERGE [{tableName}_spatial] WITH (HOLDLOCK) AS t
         USING (SELECT @spatialDocId AS docId, @spatialTypeName AS typeName,
                       @spatialMinLat AS minLat, @spatialMaxLat AS maxLat,
                       @spatialMinLng AS minLng, @spatialMaxLng AS maxLng{geomSel}) AS s
@@ -218,11 +218,13 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
     // ── Bulk import (IDocumentBackup) collision modes ──────────────────────
     // Insert mode reuses the default BuildBatchInsertSql (@data_i bound directly into the JSON column).
     // SQL Server has no ON CONFLICT — Replace / SkipExisting use a single MERGE with a VALUES row
-    // constructor as the source, aliasing its columns Id, TypeName, Data.
+    // constructor as the source, aliasing its columns Id, TypeName, Data. Every MERGE in this provider carries
+    // WITH (HOLDLOCK): without it MERGE takes no range lock between its existence check and its INSERT, so two
+    // concurrent upserts of a new key both take the NOT MATCHED branch and one fails with a PK violation.
 
     public string BuildBatchReplaceSql(string tableName, int batchSize)
     {
-        var sb = new StringBuilder($"MERGE INTO [{tableName}] AS tgt USING (VALUES ");
+        var sb = new StringBuilder($"MERGE INTO [{tableName}] WITH (HOLDLOCK) AS tgt USING (VALUES ");
         for (var i = 0; i < batchSize; i++)
         {
             if (i > 0) sb.Append(", ");
@@ -236,7 +238,7 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
 
     public string BuildBatchSkipExistingSql(string tableName, int batchSize)
     {
-        var sb = new StringBuilder($"MERGE INTO [{tableName}] AS tgt USING (VALUES ");
+        var sb = new StringBuilder($"MERGE INTO [{tableName}] WITH (HOLDLOCK) AS tgt USING (VALUES ");
         for (var i = 0; i < batchSize; i++)
         {
             if (i > 0) sb.Append(", ");
@@ -426,8 +428,11 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
         return $"EXISTS (SELECT 1 FROM OPENJSON({column}, '{parent}') WHERE [key] = N'{leaf}' AND [type] = {type})";
     }
 
+    // RETURNING NVARCHAR(MAX): without it JSON_VALUE returns nvarchar(4000) and, in lax mode, silently yields NULL for
+    // a longer string, so a long value would compare, match and project as if it were missing. RETURNING needs a
+    // JSON-typed argument, which Data always is (the documents and history tables declare it JSON).
     public string JsonExtract(string column, string jsonPath)
-        => $"JSON_VALUE({column}, '$.{jsonPath}')";
+        => $"JSON_VALUE({column}, '$.{jsonPath}' RETURNING NVARCHAR(MAX))";
 
     // JSON_VALUE returns nvarchar; cast numeric/bool so arithmetic and comparisons are typed (and so a
     // PERSISTED computed column over the expression is deterministic and therefore indexable).
@@ -443,9 +448,10 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
         if (t == typeof(decimal))
             return $"CAST({extract} AS DECIMAL(38,10))";
         // JSON_VALUE hands back the text 'true'/'false', which CAST(... AS BIT) refuses — normalize to 1/0 here
-        // and let BoolCondition turn it into a condition (SQL Server has no boolean expression type).
+        // and let BoolCondition turn it into a condition (SQL Server has no boolean expression type). Anything else
+        // (null, missing) stays NULL, as on every other provider, so `Flag == false` does not match a null bool?.
         if (t == typeof(bool))
-            return $"(CASE WHEN {extract} = 'true' THEN 1 ELSE 0 END)";
+            return $"(CASE WHEN {extract} = 'true' THEN 1 WHEN {extract} = 'false' THEN 0 END)";
         return extract;
     }
 
@@ -484,10 +490,15 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
 
     public string JsonFalse() => "CAST(0 AS BIT)";
 
+    // JSON_VALUE is NULL for an object or array (and JSON_QUERY for a scalar), so a value is present when either
+    // returns one. Both are NULL for a JSON null and for a missing member, which are the same thing here.
     public string JsonNullCheck(string column, string jsonPath, bool isNull)
     {
-        var extract = JsonExtract(column, jsonPath);
-        return isNull ? $"{extract} IS NULL" : $"{extract} IS NOT NULL";
+        var scalar = JsonExtract(column, jsonPath);
+        var structured = $"JSON_QUERY({column}, '$.{jsonPath}')";
+        return isNull
+            ? $"({scalar} IS NULL AND {structured} IS NULL)"
+            : $"({scalar} IS NOT NULL OR {structured} IS NOT NULL)";
     }
 
     public string JsonEachPrimitiveValue => "value";
@@ -847,7 +858,7 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
     {
         var vec = VecTable(tableName, typeName);
         return $"""
-            MERGE {vec} AS tgt
+            MERGE {vec} WITH (HOLDLOCK) AS tgt
             USING (SELECT @vecDocId AS docId) AS src ON tgt.docId = src.docId
             WHEN MATCHED THEN UPDATE SET embedding = CAST(@embedding AS VECTOR({mapping.Dimensions}))
             WHEN NOT MATCHED THEN INSERT (docId, typeName, embedding)
@@ -913,18 +924,31 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
     public IReadOnlyList<string> BuildCreateComputedColumnSql(string tableName, string typeName, ComputedMapping mapping, string expressionSql)
     {
         var col = mapping.ColumnName;
+        var typeLiteral = $"N'{typeName.Replace("'", "''")}'";
         // SQL Server computed columns infer their type from the (already-cast) expression; PERSISTED makes
-        // the deterministic JSON expression storable and indexable.
+        // the deterministic JSON expression storable and indexable. The table is shared by every document type, so
+        // the expression only runs for its own type: another type with a same-named property of a different kind
+        // would otherwise fail the typed cast and with it every INSERT. A string result is capped at nvarchar(4000)
+        // when indexed, since nvarchar(max) cannot be an index key.
+        var value = mapping.Indexed && IsStringResult(mapping.ResultType)
+            ? $"CAST({expressionSql} AS NVARCHAR(4000))"
+            : expressionSql;
         var statements = new List<string>
         {
             $"IF NOT EXISTS (SELECT * FROM sys.computed_columns WHERE name = '{col}' AND object_id = OBJECT_ID('{tableName}')) " +
-            $"ALTER TABLE [{tableName}] ADD [{col}] AS ({expressionSql}) PERSISTED;"
+            $"ALTER TABLE [{tableName}] ADD [{col}] AS (CASE WHEN TypeName = {typeLiteral} THEN {value} END) PERSISTED;"
         };
         if (mapping.Indexed)
             statements.Add(
                 $"IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'idx_{col}' AND object_id = OBJECT_ID('{tableName}')) " +
-                $"CREATE INDEX idx_{col} ON [{tableName}] ([{col}]) WHERE TypeName = '{typeName}';");
+                $"CREATE INDEX idx_{col} ON [{tableName}] ([{col}]) WHERE TypeName = {typeLiteral};");
         return statements;
+    }
+
+    static bool IsStringResult(Type clrType)
+    {
+        var t = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        return !t.IsEnum && !t.IsPrimitive && t != typeof(decimal);
     }
 
     public bool SupportsFullText => true;
@@ -934,14 +958,17 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
     public string BuildFullTextProbeSql(string tableName, string typeName)
         => $"SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('{tableName}') AND name = '{FtsColumn(typeName)}';";
 
-    // CONCAT needs at least two arguments, so a single mapped property still gets a trailing '' (and CONCAT turns NULLs into '')
-    static string FtsTextExpression(FullTextMapping mapping)
-        => "CONCAT(" + string.Join(", ' ', ", mapping.JsonPaths.Select(p => $"JSON_VALUE(Data, '$.{p}')")) + ", '')";
+    // CONCAT needs at least two arguments, so a single mapped property still gets a trailing '' (and CONCAT turns NULLs
+    // into ''). The column belongs to one type but lives on the shared table, so it is NULL for every other type's rows
+    // and those rows never enter the full-text index.
+    static string FtsTextExpression(string typeName, FullTextMapping mapping)
+        => $"CASE WHEN TypeName = N'{typeName.Replace("'", "''")}' THEN CONCAT(" +
+           string.Join(", ' ', ", mapping.JsonPaths.Select(p => $"JSON_VALUE(Data, '$.{p}')")) + ", '') END";
 
     const string FtsDefinitionProperty = "shiny_fts_definition";
 
     public string? GetFullTextDefinition(string tableName, string typeName, FullTextMapping mapping)
-        => IDatabaseProvider.FullTextDefinitionHash(FtsTextExpression(mapping));
+        => IDatabaseProvider.FullTextDefinitionHash(FtsTextExpression(typeName, mapping));
 
     // recorded as an extended property on the computed column, which goes with the column when it is dropped
     public string? BuildReadFullTextDefinitionSql(string tableName, string typeName)
@@ -995,7 +1022,7 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
             $"""
             IF NOT EXISTS (SELECT * FROM sys.computed_columns WHERE name = '{col}' AND object_id = OBJECT_ID('{tableName}'))
             BEGIN
-                ALTER TABLE [{tableName}] ADD [{col}] AS CAST({FtsTextExpression(mapping)} AS NVARCHAR(4000)) PERSISTED;
+                ALTER TABLE [{tableName}] ADD [{col}] AS CAST({FtsTextExpression(typeName, mapping)} AS NVARCHAR(4000)) PERSISTED;
                 DECLARE @schema sysname = OBJECT_SCHEMA_NAME(OBJECT_ID('{tableName}'));
                 EXEC sys.sp_addextendedproperty @name = N'{FtsDefinitionProperty}', @value = N'{definition}',
                     @level0type = N'SCHEMA', @level0name = @schema, @level1type = N'TABLE', @level1name = N'{tableName}',
@@ -1019,11 +1046,13 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
         string searchText, int maxResults, string? additionalWhere)
     {
         var col = FtsColumn(typeName);
-        // FREETEXTTABLE is natural-language (OR + ranked); its 4th argument caps to top-N by rank.
+        // FREETEXTTABLE is natural-language (OR + ranked). Its top_n_by_rank argument is deliberately not used: it
+        // caps the matches before the type and additionalWhere filters run, so a filtered search would come back short.
+        // TOP applies after the join and the filters instead.
         var sql = $"""
-            SELECT CAST(d.Data AS NVARCHAR(MAX)), kt.[RANK] AS score
+            SELECT TOP ({maxResults}) CAST(d.Data AS NVARCHAR(MAX)), kt.[RANK] AS score
             FROM [{tableName}] d
-            INNER JOIN FREETEXTTABLE([{tableName}], [{col}], @ftsQuery, {maxResults}) kt ON kt.[KEY] = d.FtKey
+            INNER JOIN FREETEXTTABLE([{tableName}], [{col}], @ftsQuery) kt ON kt.[KEY] = d.FtKey
             WHERE d.TypeName = @typeName
               {(additionalWhere != null ? $"AND ({additionalWhere})" : "")}
             ORDER BY kt.[RANK] DESC;
@@ -1094,7 +1123,7 @@ public class SqlServerDatabaseProvider : IDatabaseProvider
         """;
 
     public string BuildBlobUpsertSql(string tableName)
-        => $"MERGE [{tableName}_blobs] AS t " +
+        => $"MERGE [{tableName}_blobs] WITH (HOLDLOCK) AS t " +
            "USING (SELECT @id AS Id, @typeName AS TypeName, @blobKey AS BlobKey) AS s " +
            "ON t.Id = s.Id AND t.TypeName = s.TypeName AND t.BlobKey = s.BlobKey " +
            "WHEN MATCHED THEN UPDATE SET Data = @data, Length = @length, ContentType = @contentType, " +

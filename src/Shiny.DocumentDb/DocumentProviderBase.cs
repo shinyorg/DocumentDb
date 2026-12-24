@@ -205,7 +205,9 @@ public abstract class DocumentProviderBase : Diagnostics.IUnitScopeSource
         CancellationToken ct,
         Func<object, string>? jsonFactory = null) where T : class
     {
-        var typeInfo = this.ResolveTypeInfo(jsonTypeInfo);
+        var typeInfo = operation == DocumentOperation.Delete && document == null && jsonTypeInfo == null
+            ? this.ResolveTypeInfoForRemove<T>()
+            : this.ResolveTypeInfo(jsonTypeInfo);
         var typeName = this.ResolveDocumentTypeName<T>();
         var write = new DocumentWrite<T>
         {
@@ -221,6 +223,24 @@ public abstract class DocumentProviderBase : Diagnostics.IUnitScopeSource
         if (write.Context?.Document is T replaced)
             write.Document = replaced;
         return write;
+    }
+
+    /// <summary>
+    /// <c>Remove&lt;T&gt;(id)</c> takes no <see cref="JsonTypeInfo{T}"/> and only needs the id, so it must work for a
+    /// type the store's options cannot resolve (a library writing its documents with its own context into an app's
+    /// strict store) — the relational store never asked for it either. The store's type info is still used when it
+    /// has one; otherwise the id accessor falls back to the type's <c>Id</c> property.
+    /// </summary>
+    JsonTypeInfo<T>? ResolveTypeInfoForRemove<T>() where T : class
+    {
+        try
+        {
+            return this.ResolveTypeInfo<T>(null);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
