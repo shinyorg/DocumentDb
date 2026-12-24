@@ -16,7 +16,7 @@
 
 name: shiny-docdb-myadmin
 
-x-admin-image: &admin-image ghcr.io/shinyorg/shiny-docdb-myadmin:15.2.0@sha256:564c105686f85092801d2cfab3d3c20257598db151a55109a916d4254fd6d725
+x-admin-image: &admin-image ghcr.io/shinyorg/shiny-docdb-myadmin:15.3.0@sha256:96fe5d85804e46057450d3171a94173d43cd72d47b87083928050d63be0932b9
 
 services:
   # The public playground: read-only sample built on first start, no connection management, no
